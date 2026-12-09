@@ -18,9 +18,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <limits>
+#include <mutex>
 #include <queue>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -116,8 +117,7 @@ public:
     // Returns the globally oldest ready candidate leaf after validating its lazy-heap generation and access sequence.
     // No index lock is held when this method returns, so callers must validate the real metadata before acting on the
     // candidate.
-    bool PopLeafCandidate(PrefixTreeCandidate &candidate,
-                          size_t maxHeapPops = std::numeric_limits<size_t>::max(),
+    bool PopLeafCandidate(PrefixTreeCandidate &candidate, size_t maxHeapPops = std::numeric_limits<size_t>::max(),
                           size_t *heapPops = nullptr);
 
     // Requeues a candidate that was not evicted after an external metadata/lease validation. The entry is restored only
@@ -135,14 +135,20 @@ private:
     static constexpr uint64_t kTimingSampleInterval = 1024U;
 
     struct PrefixTreeNode {
+        PrefixTreeNode(const std::string &parent, uint64_t nodeGeneration, uint64_t accessSequence, size_t childCount)
+            : parentKey(parent), generation(nodeGeneration), lastAccessSequence(accessSequence),
+              childCountHint(childCount)
+        {}
+
         std::string parentKey;
         uint64_t generation{0};
-        uint64_t lastAccessSequence{0};
+        // Touch updates lastAccessSequence and heapEntryQueued while holding a shared shard lock.
+        std::atomic<uint64_t> lastAccessSequence{0};
         size_t childCountHint{0};
         bool ready{false};
         // At most one heap entry is queued for a leaf. A touch updates the sequence in-place and the entry is
         // refreshed only if it reaches the heap top, avoiding one lazy entry per read.
-        bool heapEntryQueued{false};
+        std::atomic<bool> heapEntryQueued{false};
     };
 
     struct HeapEntry {
@@ -159,7 +165,7 @@ private:
     };
 
     struct Shard {
-        mutable std::mutex nodeMutex;
+        mutable std::shared_mutex nodeMutex;
         std::unordered_map<std::string, PrefixTreeNode> nodes;
         // Child counts whose parent node is not currently present. This lets a later parent registration recover its
         // known child hint without retaining parent-to-child vectors.
@@ -171,8 +177,8 @@ private:
         ScopedShardPairLock(Shard &first, size_t firstIndex, Shard &second, size_t secondIndex);
 
     private:
-        std::unique_lock<std::mutex> firstLock_;
-        std::unique_lock<std::mutex> secondLock_;
+        std::unique_lock<std::shared_mutex> firstLock_;
+        std::unique_lock<std::shared_mutex> secondLock_;
     };
 
     size_t GetShardIndex(const std::string &key) const;
