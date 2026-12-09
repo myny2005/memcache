@@ -33,6 +33,10 @@ constexpr size_t kExpectedConcurrentNodeCount = kConcurrentThreadCount * kNodeCo
 constexpr size_t kExpectedOrphanCount = 1U;
 constexpr size_t kPrefixIndexShardCount = 64U;
 constexpr size_t kShardSearchLimit = 1024U;
+constexpr size_t kTouchesPerConcurrentThread = 256U;
+constexpr size_t kRaceTouchesPerConcurrentThread = 2048U;
+constexpr size_t kRecreationCount = 64U;
+constexpr size_t kPopRaceAttemptCount = 256U;
 
 PrefixTreeRegistration RegisterNode(PrefixTreeIndex &index, const std::string &key, const std::string &parentKey)
 {
@@ -52,6 +56,26 @@ std::pair<std::string, std::string> FindKeysInDifferentShards(const std::string 
         }
     }
     return {first, prefix + "_fallback"};
+}
+
+std::pair<std::string, std::string> FindKeysInSameShard(const std::string &prefix)
+{
+    const std::string first = prefix + "_0";
+    const size_t firstShard = std::hash<std::string>{}(first) % kPrefixIndexShardCount;
+    for (size_t index = 1; index < kShardSearchLimit; ++index) {
+        const std::string second = prefix + "_" + std::to_string(index);
+        if (std::hash<std::string>{}(second) % kPrefixIndexShardCount == firstShard) {
+            return {first, second};
+        }
+    }
+    return {first, prefix + "_fallback"};
+}
+
+void WaitForThreads(const std::atomic<size_t> &readyThreadCount, size_t expectedThreadCount)
+{
+    while (readyThreadCount.load(std::memory_order_acquire) != expectedThreadCount) {
+        std::this_thread::yield();
+    }
 }
 
 std::pair<std::string, std::string> FindKeysWithDescendingShards(const std::string &prefix)
@@ -305,6 +329,242 @@ TEST(MmcPrefixTreeIndexTest, RequeuesOnlyCurrentReadyLeaf)
     ASSERT_TRUE(index.PopLeafCandidate(current));
     EXPECT_EQ(current.generation, registration.generation);
     EXPECT_GT(current.accessSequence, candidate.accessSequence);
+}
+
+TEST(MmcPrefixTreeIndexTest, PreservesRecencyAndSingleQueuedEntryDuringConcurrentTouches)
+{
+    PrefixTreeIndex index;
+    const std::string key = "concurrent_touch_leaf";
+    const auto registration = RegisterNode(index, key, "");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady(key, generation), MMC_OK);
+    ASSERT_EQ(generation, registration.generation);
+
+    PrefixTreeNodeSnapshot beforeTouches;
+    ASSERT_EQ(index.GetSnapshot(key, beforeTouches), MMC_OK);
+    std::atomic<size_t> readyThreadCount{0};
+    std::atomic<bool> start{false};
+    std::atomic<size_t> successCount{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kConcurrentThreadCount);
+    for (size_t threadIndex = 0; threadIndex < kConcurrentThreadCount; ++threadIndex) {
+        threads.emplace_back([&index, &key, &readyThreadCount, &start, &successCount]() {
+            readyThreadCount.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (size_t touchIndex = 0; touchIndex < kTouchesPerConcurrentThread; ++touchIndex) {
+                if (index.Touch(key) == MMC_OK) {
+                    successCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    WaitForThreads(readyThreadCount, kConcurrentThreadCount);
+    start.store(true, std::memory_order_release);
+    for (auto &thread : threads) {
+        thread.join();
+    }
+
+    const size_t expectedTouchCount = kConcurrentThreadCount * kTouchesPerConcurrentThread;
+    EXPECT_EQ(successCount.load(std::memory_order_relaxed), expectedTouchCount);
+    PrefixTreeNodeSnapshot afterTouches;
+    ASSERT_EQ(index.GetSnapshot(key, afterTouches), MMC_OK);
+    EXPECT_EQ(afterTouches.lastAccessSequence, beforeTouches.lastAccessSequence + expectedTouchCount);
+    PrefixTreeIndexStats stats = index.GetStats();
+    EXPECT_EQ(stats.touchUpdateCount, expectedTouchCount);
+    EXPECT_EQ(stats.heapPushCount, 1U);
+    EXPECT_EQ(stats.heapSize, 1U);
+    EXPECT_EQ(stats.queuedLeafCount, 1U);
+
+    PrefixTreeCandidate candidate;
+    ASSERT_TRUE(index.PopLeafCandidate(candidate));
+    EXPECT_EQ(candidate.generation, registration.generation);
+    EXPECT_EQ(candidate.accessSequence, afterTouches.lastAccessSequence);
+    stats = index.GetStats();
+    EXPECT_EQ(stats.heapAccessRefreshCount, 1U);
+    EXPECT_EQ(stats.heapPushCount, 2U);
+    EXPECT_EQ(stats.heapPopCount, 2U);
+    EXPECT_EQ(stats.maxHeapSize, 1U);
+}
+
+TEST(MmcPrefixTreeIndexTest, TouchesDifferentKeysInSameShardConcurrently)
+{
+    PrefixTreeIndex index;
+    const auto [firstKey, secondKey] = FindKeysInSameShard("same_shard_touch");
+    ASSERT_EQ(std::hash<std::string>{}(firstKey) % kPrefixIndexShardCount,
+              std::hash<std::string>{}(secondKey) % kPrefixIndexShardCount);
+    RegisterNode(index, firstKey, "");
+    RegisterNode(index, secondKey, "");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady(firstKey, generation), MMC_OK);
+    ASSERT_EQ(index.MarkReady(secondKey, generation), MMC_OK);
+    PrefixTreeNodeSnapshot firstBefore;
+    PrefixTreeNodeSnapshot secondBefore;
+    ASSERT_EQ(index.GetSnapshot(firstKey, firstBefore), MMC_OK);
+    ASSERT_EQ(index.GetSnapshot(secondKey, secondBefore), MMC_OK);
+
+    std::atomic<size_t> readyThreadCount{0};
+    std::atomic<bool> start{false};
+    std::atomic<size_t> successCount{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kConcurrentThreadCount);
+    for (size_t threadIndex = 0; threadIndex < kConcurrentThreadCount; ++threadIndex) {
+        threads.emplace_back([&index, &firstKey, &secondKey, &readyThreadCount, &start, &successCount, threadIndex]() {
+            const std::string &key = threadIndex % 2U == 0U ? firstKey : secondKey;
+            readyThreadCount.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (size_t touchIndex = 0; touchIndex < kTouchesPerConcurrentThread; ++touchIndex) {
+                if (index.Touch(key) == MMC_OK) {
+                    successCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    WaitForThreads(readyThreadCount, kConcurrentThreadCount);
+    start.store(true, std::memory_order_release);
+    for (auto &thread : threads) {
+        thread.join();
+    }
+
+    const size_t expectedTouchCount = kConcurrentThreadCount * kTouchesPerConcurrentThread;
+    EXPECT_EQ(successCount.load(std::memory_order_relaxed), expectedTouchCount);
+    PrefixTreeNodeSnapshot firstAfter;
+    PrefixTreeNodeSnapshot secondAfter;
+    ASSERT_EQ(index.GetSnapshot(firstKey, firstAfter), MMC_OK);
+    ASSERT_EQ(index.GetSnapshot(secondKey, secondAfter), MMC_OK);
+    EXPECT_GT(firstAfter.lastAccessSequence, firstBefore.lastAccessSequence);
+    EXPECT_GT(secondAfter.lastAccessSequence, secondBefore.lastAccessSequence);
+    EXPECT_EQ(index.GetStats().touchUpdateCount, expectedTouchCount);
+}
+
+TEST(MmcPrefixTreeIndexTest, KeepsGenerationSafeWhileTouchRacesWithRecreation)
+{
+    PrefixTreeIndex index;
+    const std::string key = "recreated_while_touched";
+    const auto firstRegistration = RegisterNode(index, key, "");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady(key, generation), MMC_OK);
+
+    std::atomic<size_t> readyThreadCount{0};
+    std::atomic<bool> start{false};
+    std::atomic<size_t> unexpectedResultCount{0};
+    std::vector<std::thread> readers;
+    readers.reserve(kConcurrentThreadCount);
+    for (size_t threadIndex = 0; threadIndex < kConcurrentThreadCount; ++threadIndex) {
+        readers.emplace_back([&index, &key, &readyThreadCount, &start, &unexpectedResultCount]() {
+            readyThreadCount.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (size_t touchIndex = 0; touchIndex < kRaceTouchesPerConcurrentThread; ++touchIndex) {
+                const Result result = index.Touch(key);
+                if (result != MMC_OK && result != MMC_OBJECT_NOT_EXISTS && result != MMC_UNMATCHED_STATE) {
+                    unexpectedResultCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    WaitForThreads(readyThreadCount, kConcurrentThreadCount);
+
+    uint64_t finalGeneration = generation;
+    std::atomic<bool> writerSucceeded{true};
+    std::thread writer([&index, &key, &start, &finalGeneration, &writerSucceeded]() {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        uint64_t currentGeneration = finalGeneration;
+        for (size_t recreation = 0; recreation < kRecreationCount; ++recreation) {
+            if (index.RemoveIfGeneration(key, currentGeneration) != MMC_OK) {
+                writerSucceeded.store(false, std::memory_order_relaxed);
+                return;
+            }
+            PrefixTreeRegistration registration;
+            if (index.RegisterPending(key, "", registration) != MMC_OK ||
+                registration.status != PrefixTreeRegistrationStatus::INSERTED) {
+                writerSucceeded.store(false, std::memory_order_relaxed);
+                return;
+            }
+            uint64_t readyGeneration = 0;
+            if (index.MarkReady(key, readyGeneration) != MMC_OK || readyGeneration != registration.generation) {
+                writerSucceeded.store(false, std::memory_order_relaxed);
+                return;
+            }
+            currentGeneration = registration.generation;
+        }
+        finalGeneration = currentGeneration;
+    });
+
+    start.store(true, std::memory_order_release);
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    writer.join();
+
+    EXPECT_TRUE(writerSucceeded.load(std::memory_order_relaxed));
+    EXPECT_EQ(unexpectedResultCount.load(std::memory_order_relaxed), 0U);
+    PrefixTreeNodeSnapshot snapshot;
+    ASSERT_EQ(index.GetSnapshot(key, snapshot), MMC_OK);
+    EXPECT_TRUE(snapshot.ready);
+    EXPECT_EQ(snapshot.generation, finalGeneration);
+    EXPECT_NE(snapshot.generation, firstRegistration.generation);
+    EXPECT_EQ(index.RemoveIfGeneration(key, firstRegistration.generation), MMC_UNMATCHED_STATE);
+    PrefixTreeCandidate candidate;
+    ASSERT_TRUE(index.PopLeafCandidate(candidate));
+    EXPECT_EQ(candidate.generation, finalGeneration);
+}
+
+TEST(MmcPrefixTreeIndexTest, KeepsHeapBoundedWhileTouchRacesWithPopAndRequeue)
+{
+    PrefixTreeIndex index;
+    const std::string key = "pop_requeue_while_touched";
+    const auto registration = RegisterNode(index, key, "");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady(key, generation), MMC_OK);
+
+    std::atomic<size_t> readyThreadCount{0};
+    std::atomic<bool> start{false};
+    std::atomic<size_t> touchFailureCount{0};
+    std::vector<std::thread> readers;
+    readers.reserve(kConcurrentThreadCount);
+    for (size_t threadIndex = 0; threadIndex < kConcurrentThreadCount; ++threadIndex) {
+        readers.emplace_back([&index, &key, &readyThreadCount, &start, &touchFailureCount]() {
+            readyThreadCount.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (size_t touchIndex = 0; touchIndex < kRaceTouchesPerConcurrentThread; ++touchIndex) {
+                if (index.Touch(key) != MMC_OK) {
+                    touchFailureCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    WaitForThreads(readyThreadCount, kConcurrentThreadCount);
+    start.store(true, std::memory_order_release);
+
+    for (size_t attempt = 0; attempt < kPopRaceAttemptCount; ++attempt) {
+        PrefixTreeCandidate candidate;
+        if (index.PopLeafCandidate(candidate, 1U)) {
+            index.RequeueCandidate(candidate);
+        }
+        std::this_thread::yield();
+    }
+    for (auto &reader : readers) {
+        reader.join();
+    }
+
+    EXPECT_EQ(touchFailureCount.load(std::memory_order_relaxed), 0U);
+    PrefixTreeCandidate current;
+    ASSERT_TRUE(index.PopLeafCandidate(current));
+    EXPECT_EQ(current.generation, registration.generation);
+    EXPECT_TRUE(index.IsCurrentReadyLeaf(current));
+    const PrefixTreeIndexStats stats = index.GetStats();
+    EXPECT_EQ(stats.maxHeapSize, 1U);
+    EXPECT_EQ(stats.heapSize, 0U);
+    EXPECT_EQ(stats.queuedLeafCount, 0U);
 }
 
 TEST(MmcPrefixTreeIndexTest, HandlesConcurrentRegisterTouchAndRemove)
