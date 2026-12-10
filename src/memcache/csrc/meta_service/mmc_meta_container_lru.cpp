@@ -35,7 +35,9 @@ constexpr uint64_t kLazyDemotedAccessSequence = 0;
 template<typename Key, typename Value>
 class MmcMetaContainerLRU : public MmcMetaContainer<Key, Value> {
 public:
-    explicit MmcMetaContainerLRU(std::function<MediaType(const Value &)> getTypeFunc) : getTypeFunc_(getTypeFunc)
+    explicit MmcMetaContainerLRU(std::function<MediaType(const Value &)> getTypeFunc,
+                                 bool fifoEvictionEnabled = false)
+        : getTypeFunc_(getTypeFunc), fifoEvictionEnabled_(fifoEvictionEnabled)
     {
         for (size_t i = 0; i < static_cast<size_t>(MEDIA_NONE); ++i) {
             lazySuffixBegin_[i] = lruLists_[i].end();
@@ -54,8 +56,7 @@ private:
 	// Access requires holding the write lock for metaLock_, or holding both the read lock for metaLock_ and the lruLock_.
         MediaType mediaType_;
         typename std::list<Key>::iterator lruIter_;
-        // 最后一次被访问 的全局顺序号
-	// Global sequence number of the last access
+        // Global sequence number of the last access in LRU mode, or insertion into the current medium in FIFO mode.
         uint64_t accessSequence_;
         // Lazy-deletion flag: true means this entry is in the lazy suffix, awaiting priority eviction in FIFO order.
         bool lazy_ = false;
@@ -72,6 +73,7 @@ private:
     MmcReadWriteLock lruLock_;
     MmcReadWriteLock metaLock_;
     std::function<MediaType(const Value &)> getTypeFunc_;
+    const bool fifoEvictionEnabled_;
     // All ShardedLRU template instances share one global, monotonically increasing access sequence.
     // Allocate from 1; reserve 0 for kLazyDemotedAccessSequence to avoid collision with normal access sequences.
     inline static std::atomic<uint64_t> nextAccessSequence_{1};
@@ -390,7 +392,11 @@ public:
             MMC_LOG_ERROR("Promote: Key " << key << " not found in MmcMetaContainer. ErrCode: " << MMC_UNMATCHED_KEY);
             return MMC_UNMATCHED_KEY;
         }
-        UpdateLRU(iter->first, iter->second);
+        if (fifoEvictionEnabled_) {
+            UpdateFifo(iter->first, iter->second);
+        } else {
+            UpdateLRU(iter->first, iter->second);
+        }
         return MMC_OK;
     }
 
@@ -783,6 +789,33 @@ public:
     }
 
 private:
+    void UpdateFifo(const Key &key, ValueLruItem &lruItem)
+    {
+        {
+            MmcReadGuard lockGuard(lruLock_);
+            if (lruItem.mediaType_ == MEDIA_NONE) {
+                MMC_LOG_DEBUG("Skipped FIFO access for key=" << key << ", mediaType is NONE (key in transition)");
+                return;
+            }
+            if (!lruItem.lazy_) {
+                return;
+            }
+        }
+
+        // Ordinary FIFO accesses never modify the queue. A lazy entry still needs exclusive access because the
+        // existing Promote contract revives it and removes it from the priority-eviction suffix.
+        MmcWriteGuard lockGuard(lruLock_);
+        if (lruItem.mediaType_ == MEDIA_NONE || !lruItem.lazy_) {
+            return;
+        }
+        auto &lruList = lruLists_[lruItem.mediaType_];
+        AdvanceLazySuffixBegin(lruList, lruItem.mediaType_, lruItem.lruIter_);
+        DecreaseLazySuffixCount(lruItem.mediaType_, true);
+        lruList.splice(lruList.begin(), lruList, lruItem.lruIter_);
+        lruItem.accessSequence_ = NextAccessSequence();
+        lruItem.lazy_ = false;
+    }
+
     void UpdateLRU(const Key &key, ValueLruItem &lruItem)
     {
         MmcWriteGuard lockGuard(lruLock_);

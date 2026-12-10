@@ -125,7 +125,7 @@ MmcMetaMetricManager::MmcMetaMetricManager()
       prefixEvictionAttemptCounter_("memcache_prefix_eviction_attempts_total", "Prefix eviction candidate attempts"),
       prefixEvictionSuccessCounter_("memcache_prefix_eviction_success_total", "Successful prefix-selected evictions"),
       prefixEvictionLruFallbackCounter_("memcache_prefix_eviction_lru_fallback_total",
-                                        "Eviction slots completed through ordinary LRU"),
+                                        "Eviction slots completed through the ordinary LRU/FIFO policy"),
       asyncFlushBlobAddedCounter_("memcache_flush_blobs_total", "Total number of SSD blobs registered via async flush"),
       asyncFlushBlobBytesCounter_("memcache_flush_bytes_total", "Total bytes flushed to SSD via async flush"),
       localFirstFallbackCounter_("memcache_local_first_fallback_total",

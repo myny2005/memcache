@@ -39,12 +39,14 @@ constexpr uint64_t kShardHashBits = 64;
 template<typename Key, typename Value>
 class MmcMetaContainerShardedLRU : public MmcMetaContainer<Key, Value> {
 public:
-    explicit MmcMetaContainerShardedLRU(std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount)
+    explicit MmcMetaContainerShardedLRU(std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount,
+                                        bool fifoEvictionEnabled = false)
         : shardSelectShift_(kShardHashBits - GetShardSelectBits(lruShardCount))
     {
         shards_.reserve(lruShardCount);
         for (uint32_t i = 0; i < lruShardCount; ++i) {
-            shards_.emplace_back(std::make_unique<MmcMetaContainerLRU<Key, Value>>(getTypeFunc));
+            shards_.emplace_back(
+                std::make_unique<MmcMetaContainerLRU<Key, Value>>(getTypeFunc, fifoEvictionEnabled));
         }
     }
 
@@ -578,13 +580,15 @@ template class MmcMetaContainerShardedLRU<std::string, MmcMemObjMetaPtr>;
 template<typename Key, typename Value>
 MmcRef<MmcMetaContainer<Key, Value>>
 MmcMetaContainerFactory<Key, Value>::Create(MetaLruType lruType, std::function<MediaType(const Value &)> getTypeFunc,
-                                            uint32_t lruShardCount)
+                                             uint32_t lruShardCount, bool fifoEvictionEnabled)
 {
     switch (lruType) {
         case MetaLruType::LRU:
-            return MmcMakeRef<MmcMetaContainerLRU<Key, Value>>(getTypeFunc).Get();
+            return MmcMakeRef<MmcMetaContainerLRU<Key, Value>>(getTypeFunc, fifoEvictionEnabled).Get();
         case MetaLruType::SHARDED_LRU:
-            return MmcMakeRef<MmcMetaContainerShardedLRU<Key, Value>>(getTypeFunc, lruShardCount).Get();
+            return MmcMakeRef<MmcMetaContainerShardedLRU<Key, Value>>(getTypeFunc, lruShardCount,
+                                                                      fifoEvictionEnabled)
+                .Get();
         default:
             return nullptr;
     }

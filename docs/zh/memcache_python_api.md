@@ -68,6 +68,7 @@ Create and manage metadata service startup configurations.
 | evict_threshold_high | int | 90 | evict high water mark percentage |
 | evict_threshold_low | int | 80 | evict low water level percentage |
 | evict_check_interval_seconds | int | 5 | Periodic eviction check interval, in seconds; when set to 0, periodic checking is disabled; in HA mode, only the elected Master performs periodic checking, Standby and nodes with unknown roles do not perform |
+| fifo_eviction_enabled | bool | false | Use insertion-order FIFO instead of access-order LRU for ordinary eviction; takes effect after MetaService restarts. |
 | net_pool_base | int | 16 | Number of threads in the MetaService asynchronous network thread pool; range [4, 256]. Takes effect after MetaService restarts. |
 | ubs_io_enable | bool | false | Whether to enable UBS_IO |
 | tls_enable | bool | false | Whether to enable TLS for metaservice |

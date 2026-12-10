@@ -104,7 +104,8 @@ template<typename Key, typename Value>
 class MmcMetaContainerFactory {
 public:
     static MmcRef<MmcMetaContainer<Key, Value>>
-    Create(MetaLruType lruType, std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount);
+    Create(MetaLruType lruType, std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount,
+           bool fifoEvictionEnabled = false);
 };
 } // namespace mmc
 } // namespace ock

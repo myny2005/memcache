@@ -182,6 +182,8 @@ struct MmcMetaExtConfig {
     bool prefetchEnabled = false;
     // Disabled by default: normal eviction uses only LRU until prefix behavior is explicitly enabled.
     bool prefixEvictionEnabled = false;
+    // Disabled by default: ordinary candidate ordering remains access-based LRU unless FIFO is explicitly enabled.
+    bool fifoEvictionEnabled = false;
     uint64_t pendingWaitTimeoutMs = 300U;
 };
 
@@ -225,8 +227,8 @@ public:
         globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>();
         MMC_ASSERT_LOG_AND_RETURN(globalAllocator_ != nullptr, "globalAllocator_ is nullptr", MMC_MALLOC_FAILED);
         auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
-        metaContainer_ =
-            MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+        metaContainer_ = MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>::Create(
+            lruType_, GetTypeFunc, lruShardCount_, extConfig_.fifoEvictionEnabled);
         MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);

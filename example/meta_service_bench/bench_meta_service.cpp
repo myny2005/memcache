@@ -198,6 +198,7 @@ struct BenchConfig {
     uint32_t prefixComponentCount = kDefaultPrefixComponentCount;
     uint64_t prefixSeed = kDefaultPrefixSeed;
     bool prefixEvictionEnabled = false;
+    bool fifoEvictionEnabled = false;
     PrefixAllocationMode prefixAllocationMode = PrefixAllocationMode::PARENT_AWARE;
     bool requireEviction = false;
     bool validatePrefixWorkload = false;
@@ -1405,6 +1406,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
     cfg.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
     cfg.lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT;
     cfg.prefixEvictionEnabled = benchConfig.prefixEvictionEnabled;
+    cfg.fifoEvictionEnabled = benchConfig.fifoEvictionEnabled;
     cfg.logLevel = WARN_LEVEL;
     cfg.evictThresholdHigh = kEvictThresholdHigh;
     cfg.evictThresholdLow = kEvictThresholdLow;
@@ -1638,7 +1640,9 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
                 << kDefaultPrefixComponentCount << ")\n"
                 << "  --seed <value>                        Prefix workload seed (default: "
                 << kDefaultPrefixSeed << ")\n"
-                << "  --prefix-eviction                     Prefer prefix leaves before LRU eviction"
+                 << "  --prefix-eviction                     Prefer prefix leaves before LRU eviction"
+                 << " (default: off)\n"
+                << "  --fifo-eviction                       Keep insertion order instead of promoting on access"
                 << " (default: off)\n"
                 << "  --prefix-allocation <legacy|parent-aware>  Allocation API for prefix workload"
                 << " (default: parent-aware)\n"
@@ -1656,6 +1660,10 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
         }
         if (a == "--prefix-eviction") {
             cfg.prefixEvictionEnabled = true;
+            continue;
+        }
+        if (a == "--fifo-eviction") {
+            cfg.fifoEvictionEnabled = true;
             continue;
         }
         if (a == "--require-eviction") {
@@ -1788,8 +1796,9 @@ int main(int argc, char *argv[])
               << "  Total ops:    " << (cfg.processCount * cfg.threadCount * cfg.opsPerThread) << "\n"
                << "  Key space:    " << cfg.keySpaceSize << "\n"
                << "  Workload:     " << WorkloadModeName(cfg.workloadMode) << "\n"
-               << "  Prefix eviction: " << (cfg.prefixEvictionEnabled ? "on" : "off") << "\n"
-               << "  Prefix allocation: " << PrefixAllocationModeName(cfg.prefixAllocationMode) << "\n"
+                << "  Prefix eviction: " << (cfg.prefixEvictionEnabled ? "on" : "off") << "\n"
+               << "  FIFO eviction: " << (cfg.fifoEvictionEnabled ? "on" : "off") << "\n"
+                << "  Prefix allocation: " << PrefixAllocationModeName(cfg.prefixAllocationMode) << "\n"
               << "  Blob size:    " << cfg.blobSize << " bytes\n"
               << "  Warmup keys:  " << cfg.warmupKeyCount << "\n"
               << "  Put percent:  " << cfg.putPercent << "%\n"

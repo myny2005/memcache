@@ -377,6 +377,7 @@ public:
         config.lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE) == "sharded_lru" ? MMC_META_LRU_TYPE_SHARDED_LRU
                                                                                           : MMC_META_LRU_TYPE_LRU;
         config.prefixEvictionEnabled = GetBool(ConfConstant::OCK_MMC_PREFIX_EVICTION_ENABLED);
+        config.fifoEvictionEnabled = GetBool(ConfConstant::OCK_MMC_FIFO_EVICTION_ENABLED);
         config.evictYieldInterval = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_INTERVAL));
         config.evictYieldDurationUs = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_DURATION_US));
         config.logRotationFileSize = GetInt(ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE) * MB_NUM;

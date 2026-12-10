@@ -118,6 +118,8 @@ typedef struct {
     uint32_t netPoolBase;
     // Enables best-effort prefix-aware candidate selection for normal watermark eviction. Disabled by default.
     bool prefixEvictionEnabled;
+    // Uses insertion-order FIFO instead of access-order LRU for ordinary eviction. Disabled by default.
+    bool fifoEvictionEnabled;
 } mmc_meta_service_config_t;
 
 typedef struct {

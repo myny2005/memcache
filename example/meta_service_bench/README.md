@@ -88,6 +88,7 @@ from the index. C enables normal watermark eviction that prefers ready prefix-tr
 | `--components N` | Physical components per logical page; `2` means K and V. |
 | `--seed N` | Deterministic request generator seed. |
 | `--prefix-eviction` | Enable prefix-leaf preference for normal watermark eviction. Default: off. |
+| `--fifo-eviction` | Use insertion-order FIFO instead of access-order LRU for ordinary eviction. Default: off. |
 | `--prefix-allocation legacy` | Use the original non-parent-aware `BatchAllocRequest`; use with LRU only (A). |
 | `--prefix-allocation parent-aware` | Use `BatchAllocWithParentsRequest`; use without prefix eviction for B and with it for C. Default. |
 | `--require-eviction` | Return failure unless the final direct MetaService snapshot reports at least one eviction. |
