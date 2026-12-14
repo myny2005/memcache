@@ -206,12 +206,16 @@ Result PrefixTreeIndex::Touch(const std::string &key)
         if (!node->second.ready) {
             return MMC_UNMATCHED_STATE;
         }
-        // Shared Touch calls may reserve access sequences out of order, so recency must only move forward.
+        // Shared Touch calls may reserve access sequences out of order, so recency must only move forward. Make a
+        // single publish attempt: if another touch wins the race, its sequence is already in the node, so the stored
+        // value is an approximate (monotonic, never decreasing) maximum instead of an exact one.
         const uint64_t nextSequence = NextAccessSequence();
         uint64_t accessSequence = node->second.lastAccessSequence.load(std::memory_order_relaxed);
-        while (accessSequence < nextSequence &&
-               !node->second.lastAccessSequence.compare_exchange_weak(
-                   accessSequence, nextSequence, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+        if (accessSequence < nextSequence) {
+            node->second.lastAccessSequence.compare_exchange_strong(accessSequence, nextSequence,
+                                                                   std::memory_order_relaxed,
+                                                                   std::memory_order_relaxed);
+        }
         accessSequence = node->second.lastAccessSequence.load(std::memory_order_relaxed);
         touchUpdateCount_.fetch_add(1, std::memory_order_relaxed);
         bool expected = false;
