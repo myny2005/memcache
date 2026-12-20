@@ -74,15 +74,20 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
         return MMC_OK;
     }
     options_ = options;
-    MMC_VALIDATE_RETURN(options.lruType == MMC_META_LRU_TYPE_LRU || options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU,
-                        "invalid param, lruType must be lru or sharded_lru", MMC_INVALID_PARAM);
-    if (options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU) {
+    MMC_VALIDATE_RETURN(options.lruType == MMC_META_LRU_TYPE_LRU || options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU ||
+                            options.lruType == MMC_META_LRU_TYPE_TREE,
+                        "invalid param, lruType must be lru, sharded_lru, or tree", MMC_INVALID_PARAM);
+    if (options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU || options.lruType == MMC_META_LRU_TYPE_TREE) {
         MMC_VALIDATE_RETURN(options.lruShardCount >= 1 && options.lruShardCount <= MMC_MAX_META_LRU_SHARD_COUNT &&
                                 (options.lruShardCount & (options.lruShardCount - 1)) == 0,
                             "invalid param, lruShardCount must be a power of two in range [1, " +
                                 std::to_string(MMC_MAX_META_LRU_SHARD_COUNT) + "]",
                             MMC_INVALID_PARAM);
     }
+    MMC_VALIDATE_RETURN(options.lruType != MMC_META_LRU_TYPE_TREE ||
+                            (!options.prefixEvictionEnabled && !options.fifoEvictionEnabled),
+                        "invalid param, tree eviction cannot be combined with prefix_eviction or fifo_eviction",
+                        MMC_INVALID_PARAM);
     MMC_VALIDATE_RETURN(options.evictThresholdHigh > options.evictThresholdLow,
                         "invalid param, evictThresholdHigh must large than evictThresholdLow", MMC_INVALID_PARAM);
     options_.netPoolBase = options.netPoolBase == 0 ? MMC_DEFAULT_META_NET_POOL_BASE : options.netPoolBase;
@@ -134,6 +139,7 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     MmcMetaExtConfig extConfig{};
     extConfig.prefetchEnabled = options.prefetchEnabled;
     extConfig.prefixEvictionEnabled = options.prefixEvictionEnabled;
+    extConfig.fifoEvictionEnabled = options.fifoEvictionEnabled;
     extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
     MMC_RETURN_ERROR(metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow,
                                           extConfig, options.evictYieldInterval, options.evictYieldDurationUs,

@@ -55,6 +55,7 @@ constexpr size_t CAPACITY_PREFIX_CANDIDATE_LIMIT = 64U;
 constexpr uint64_t DEFRAG_EVICT_RELEASE_PERCENT = 5U;
 constexpr uint64_t PREFIX_TREE_METRIC_PUBLISH_INTERVAL = 1024U;
 constexpr uint64_t DEFRAG_EVICT_CANDIDATE_PERCENT = 20U;
+constexpr uint64_t EVICTION_SELECTION_BENCHMARK_RELEASE_WAIT_TIMEOUT_MS = 5000U;
 /* 单次分配调用内强制淘汰的最大重试次数：首次失败后最多再重试一次，仍失败则终止，
    避免逐轮清空整个介质缓存造成无意义的数据丢失（如超过任一 rank 的总容量） */
 constexpr uint64_t FORCE_EVICT_MAX_RETRY_COUNT = 1U;
@@ -172,7 +173,7 @@ Result MmcMetaManager::Get(const std::string &key, uint64_t operateId, MmcBlobFi
     }
 
     TP_TRACE_BEGIN(TP_MMC_META_GET_PROMOTE_LRU);
-    ret = metaContainer_->Promote(key);
+    ret = PromoteOnRead(key);
     TP_TRACE_END(TP_MMC_META_GET_PROMOTE_LRU, ret);
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("Get key: " << key << " Promote failed. ErrCode: " << ret);
@@ -534,7 +535,7 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
 {
     const std::string &key = context.keys[index];
     context.objs[index] = memObj;
-    metaContainer_->Promote(key);
+    (void)PromoteOnRead(key);
 
     std::unique_lock<std::mutex> guard(memObj->Mutex());
     MmcBlobFilterPtr filterPtr = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_NONE, NONE);
@@ -815,6 +816,9 @@ Result MmcMetaManager::ApplyRewarm(const std::string &key, const MmcMemObjMetaPt
     objMeta.FillFromMeta(memObj, {dstBlob->GetDesc()});
 
     metaContainer_->InsertLru(key, ctx.dstMedia);
+    if (TreeEvictionEnabled()) {
+        (void)metaContainer_->MarkEvictionReadyIfMatch(key, memObj);
+    }
     MmcMetaMetricManager::GetInstance().IncrementRewarmCounter(srcDesc.rank_);
     if (attachReadLease) {
         MmcMetaMetricManager::GetInstance().IncrementGetHitSsdCounter(srcDesc.rank_);
@@ -1018,7 +1022,7 @@ Result MmcMetaManager::ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &me
         return ret;
     }
 
-    ret = metaContainer_->Promote(key);
+    ret = PromoteOnRead(key);
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("ExistKey key: " << key << " Promote failed. ErrCode: " << ret);
         return ret;
@@ -1113,7 +1117,7 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
         };
     std::function<std::vector<std::string>(MediaType, size_t)> preferredKeyProvider;
     std::function<void(size_t, size_t, size_t)> preferredEvictionReporter;
-    if (extConfig_.prefixEvictionEnabled) {
+    if (extConfig_.prefixEvictionEnabled && !TreeEvictionEnabled()) {
         auto preferredCandidates = std::make_shared<std::unordered_map<std::string, PrefixTreeCandidate>>();
         const auto prefixAwareMoveFunc = moveFunc;
         moveFunc = [this, preferredCandidates, prefixAwareMoveFunc](const std::string &key,
@@ -1197,6 +1201,238 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
         RecordElapsedUs(evictLockStart, watermarkEvictionDurationUs_);
         evictCheck_.store(false);
     }
+}
+
+Result MmcMetaManager::GetEvictionSelectionBenchmarkCacheState(MediaType media,
+                                                                EvictionSelectionBenchmarkCacheState &state)
+{
+    state = {};
+    if (media >= MEDIA_NONE || media == MEDIA_SSD || metaContainer_ == nullptr) {
+        return MMC_INVALID_PARAM;
+    }
+
+    std::vector<std::string> keys;
+    metaContainer_->GetAllKeys(keys);
+    state.keyCount = keys.size();
+    for (const auto &key : keys) {
+        MmcMemObjMetaPtr objMeta;
+        if (metaContainer_->Get(key, objMeta) != MMC_OK || objMeta == nullptr) {
+            return MMC_ERROR;
+        }
+        std::lock_guard<std::mutex> guard(objMeta->Mutex());
+        for (const auto &blob : objMeta->GetBlobs()) {
+            if (blob == nullptr || blob->Type() != media) {
+                continue;
+            }
+            state.residentBytes += blob->AllocSize();
+            if (blob->State() == READABLE) {
+                ++state.readableBlobCount;
+            } else if (blob->State() == ALLOCATED) {
+                ++state.allocatedBlobCount;
+            }
+            if (blob->UseCount() != 0U) {
+                ++state.activeLeaseCount;
+                if (blob->State() == ALLOCATED) {
+                    ++state.outstandingWriteLeaseCount;
+                }
+            }
+        }
+    }
+    return MMC_OK;
+}
+
+Result MmcMetaManager::RunEvictionSelectionBenchmark(const EvictionSelectionBenchmarkOptions &options,
+                                                      EvictionSelectionBenchmarkStats &stats)
+{
+    stats = {};
+    if (options.media >= MEDIA_NONE || options.media == MEDIA_SSD || options.targetBytes == 0U ||
+        options.targetKeyCount == 0U || options.targetBytes % options.targetKeyCount != 0U ||
+        metaContainer_ == nullptr || globalAllocator_ == nullptr) {
+        return MMC_INVALID_PARAM;
+    }
+    if (options.mode == EvictionSelectionBenchmarkMode::PREFIX_LEAF && !extConfig_.prefixEvictionEnabled) {
+        // Configuration D deliberately maintains the index but must stay on LRU.
+        return MMC_INVALID_PARAM;
+    }
+
+    EvictionSelectionBenchmarkCacheState initialState;
+    MMC_RETURN_ERROR(GetEvictionSelectionBenchmarkCacheState(options.media, initialState),
+                     "Unable to inspect controlled eviction benchmark state");
+    if (initialState.outstandingWriteLeaseCount != 0U) {
+        MMC_LOG_ERROR("Controlled eviction benchmark requires no outstanding write leases");
+        return MMC_UNMATCHED_STATE;
+    }
+    stats.initialResidentBytes = initialState.residentBytes;
+    stats.targetBytes = options.targetBytes;
+
+    bool expected = false;
+    const auto lockWaitStart = std::chrono::steady_clock::now();
+    if (!evictCheck_.compare_exchange_strong(expected, true)) {
+        stats.evictLockWaitDurationUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - lockWaitStart)
+                .count());
+        return MMC_ERROR;
+    }
+    stats.evictLockWaitDurationUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - lockWaitStart)
+            .count());
+    const auto totalStart = std::chrono::steady_clock::now();
+    const PrefixTreeIndexStats prefixBefore = prefixTreeIndex_.GetStats();
+    const CapacityEvictionStats callbackBefore = GetCapacityEvictionStats();
+    const uint64_t freeBefore = globalAllocator_->GetFreeSpace(options.media);
+    const uint64_t bytesPerTargetKey = options.targetBytes / options.targetKeyCount;
+
+    while (stats.releasedBytes < options.targetBytes) {
+        const uint64_t remainingKeys = options.targetKeyCount > stats.keysReleased
+                                           ? options.targetKeyCount - stats.keysReleased
+                                           : 1U;
+        const size_t requestedCandidates = static_cast<size_t>(remainingKeys);
+        std::vector<std::string> keys;
+        std::unordered_map<std::string, PrefixTreeCandidate> prefixCandidates;
+        std::vector<PrefixTreeCandidate> prefixCandidatesToRequeue;
+
+        const auto selectionStart = std::chrono::steady_clock::now();
+        if (options.mode == EvictionSelectionBenchmarkMode::PREFIX_LEAF) {
+            constexpr size_t kPrefixCandidateMultiplier = 4U;
+            const size_t maxRequested = std::numeric_limits<size_t>::max() / kPrefixCandidateMultiplier;
+            const size_t inspectionLimit = requestedCandidates > maxRequested
+                                               ? std::numeric_limits<size_t>::max()
+                                               : requestedCandidates * kPrefixCandidateMultiplier;
+            keys.reserve(requestedCandidates);
+            for (size_t inspected = 0; inspected < inspectionLimit && keys.size() < requestedCandidates; ++inspected) {
+                PrefixTreeCandidate candidate;
+                bool popped = false;
+                const auto heapStart = std::chrono::steady_clock::now();
+                popped = prefixTreeIndex_.PopLeafCandidate(candidate);
+                stats.prefixHeapOperationDurationUs += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - heapStart)
+                        .count());
+                if (!popped) {
+                    break;
+                }
+                const auto validationStart = std::chrono::steady_clock::now();
+                const bool currentReadyLeaf = prefixTreeIndex_.IsCurrentReadyLeaf(candidate);
+                stats.candidateValidationDurationUs += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                          validationStart)
+                        .count());
+                if (!currentReadyLeaf || metaContainer_->GetMediaType(candidate.key) != options.media) {
+                    prefixCandidatesToRequeue.emplace_back(std::move(candidate));
+                    continue;
+                }
+                keys.emplace_back(candidate.key);
+                prefixCandidates.emplace(candidate.key, std::move(candidate));
+            }
+        }
+
+        // LRU is the complete selection path for B/D and the fallback for C.
+        if (options.mode == EvictionSelectionBenchmarkMode::LRU || keys.size() < requestedCandidates) {
+            const size_t remaining = requestedCandidates - keys.size();
+            const auto lruStart = std::chrono::steady_clock::now();
+            const auto lruCandidates = metaContainer_->GetEvictCandidateKeys(options.media, remaining + keys.size());
+            stats.lruCandidateEnumerationDurationUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - lruStart)
+                    .count());
+            for (const auto &key : lruCandidates) {
+                if (keys.size() >= requestedCandidates) {
+                    break;
+                }
+                if (prefixCandidates.find(key) == prefixCandidates.end()) {
+                    keys.push_back(key);
+                }
+            }
+            if (options.mode == EvictionSelectionBenchmarkMode::PREFIX_LEAF && !lruCandidates.empty()) {
+                ++stats.lruFallbacks;
+            }
+        }
+        stats.candidateSelectionDurationUs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - selectionStart)
+                .count());
+
+        if (keys.empty()) {
+            break;
+        }
+
+        const auto callbackStart = std::chrono::steady_clock::now();
+        const size_t released = metaContainer_->EvictPreferredCandidates(
+            keys,
+            [this, &prefixCandidates](const std::string &key, const MmcMemObjMetaPtr &objMeta,
+                                      MediaType srcMedia) -> EvictResult {
+                const auto prefixCandidate = prefixCandidates.find(key);
+                if (prefixCandidate != prefixCandidates.end() &&
+                    !prefixTreeIndex_.IsCurrentReadyLeaf(prefixCandidate->second)) {
+                    return EvictResult::FAIL;
+                }
+                return EvictCallBackFunction(key, objMeta, srcMedia);
+            },
+            options.media, 0U, 0U);
+        const auto callbackElapsed = std::chrono::steady_clock::now() - callbackStart;
+        (void)callbackElapsed; // Callback-only time is read from EvictCallBackFunction's independent instrumentation.
+        stats.keysAttempted += keys.size();
+        stats.keysReleased += released;
+        stats.failedReleases += keys.size() - released;
+
+        if (!prefixCandidates.empty() || !prefixCandidatesToRequeue.empty()) {
+            const auto requeueStart = std::chrono::steady_clock::now();
+            for (const auto &entry : prefixCandidates) {
+                prefixTreeIndex_.RequeueCandidate(entry.second);
+            }
+            for (const auto &candidate : prefixCandidatesToRequeue) {
+                prefixTreeIndex_.RequeueCandidate(candidate);
+            }
+            stats.candidateRequeues += prefixCandidates.size() + prefixCandidatesToRequeue.size();
+            stats.candidateRequeueDurationUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - requeueStart)
+                    .count());
+        }
+
+        const uint64_t expectedReleasedBytes = stats.keysReleased >= options.targetKeyCount
+                                                   ? options.targetBytes
+                                                   : stats.keysReleased * bytesPerTargetKey;
+        const auto releaseWaitStart = std::chrono::steady_clock::now();
+        const auto releaseDeadline = releaseWaitStart +
+                                     std::chrono::milliseconds(EVICTION_SELECTION_BENCHMARK_RELEASE_WAIT_TIMEOUT_MS);
+        do {
+            const uint64_t freeNow = globalAllocator_->GetFreeSpace(options.media);
+            stats.releasedBytes = freeNow >= freeBefore ? freeNow - freeBefore : 0U;
+            if (stats.releasedBytes >= expectedReleasedBytes || std::chrono::steady_clock::now() >= releaseDeadline) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (true);
+        stats.asyncReleaseWaitDurationUs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - releaseWaitStart)
+                .count());
+        if (released == 0U || stats.releasedBytes < expectedReleasedBytes) {
+            break;
+        }
+    }
+
+    const PrefixTreeIndexStats prefixAfter = prefixTreeIndex_.GetStats();
+    const CapacityEvictionStats callbackAfter = GetCapacityEvictionStats();
+    const auto totalEnd = std::chrono::steady_clock::now();
+    stats.totalWallTimeUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(totalEnd - totalStart).count());
+    stats.evictLockHoldDurationUs = stats.totalWallTimeUs;
+    stats.evictionCallbackDurationUs =
+        callbackAfter.evictionCallbackDurationUs - callbackBefore.evictionCallbackDurationUs;
+    stats.callbackObjectLockWaitDurationNs = callbackAfter.evictionCallbackObjectLockWaitDurationNs -
+                                              callbackBefore.evictionCallbackObjectLockWaitDurationNs;
+    stats.callbackObjectLockHoldDurationNs = callbackAfter.evictionCallbackObjectLockHoldDurationNs -
+                                              callbackBefore.evictionCallbackObjectLockHoldDurationNs;
+    stats.heapPushes = prefixAfter.heapPushCount - prefixBefore.heapPushCount;
+    stats.heapPops = prefixAfter.heapPopCount - prefixBefore.heapPopCount;
+    stats.staleHeapPops = prefixAfter.staleHeapPopCount - prefixBefore.staleHeapPopCount;
+    stats.candidateValidations = prefixAfter.candidateValidationCount - prefixBefore.candidateValidationCount;
+    stats.prefixShardLockWaitDurationNs = prefixAfter.shardLockWaitDurationNs - prefixBefore.shardLockWaitDurationNs;
+    stats.prefixShardLockHoldDurationNs = prefixAfter.shardLockHoldDurationNs - prefixBefore.shardLockHoldDurationNs;
+    stats.prefixHeapLockWaitDurationNs = prefixAfter.heapLockWaitDurationNs - prefixBefore.heapLockWaitDurationNs;
+    stats.prefixHeapLockHoldDurationNs = prefixAfter.heapLockHoldDurationNs - prefixBefore.heapLockHoldDurationNs;
+    // The controlled benchmark population creates exactly one blob per key.
+    stats.blobsReleased = stats.keysReleased;
+    stats.targetReached = stats.releasedBytes >= options.targetBytes;
+    evictCheck_.store(false, std::memory_order_relaxed);
+    return stats.targetReached ? MMC_OK : MMC_ERROR;
 }
 
 Result MmcMetaManager::AllocWithForceEvict(const AllocOptions &allocOpt, MediaType media,
@@ -1300,7 +1536,7 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
     Result ret = originRet;
     size_t prefixAttempted = 0;
     size_t prefixReleased = 0;
-    if (extConfig_.prefixEvictionEnabled) {
+    if (extConfig_.prefixEvictionEnabled && !TreeEvictionEnabled()) {
         AtomicDurationGuard prefixDuration(capacityEvictionPrefixDurationUs_);
         const size_t candidateLimit = std::min(candidateCount, CAPACITY_PREFIX_CANDIDATE_LIMIT);
         size_t remainingHeapPops = CAPACITY_PREFIX_CANDIDATE_LIMIT;
@@ -1378,32 +1614,43 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
 
     capacityLruFallbackAttemptCount_.fetch_add(1, std::memory_order_relaxed);
     AtomicDurationGuard lruDuration(capacityEvictionLruDurationUs_);
-    const auto lruCandidates = metaContainer_->GetEvictCandidateKeys(media, candidateCount);
-    for (const auto &key : lruCandidates) {
-        if (!attemptedKeys.emplace(key).second) {
-            continue;
+    const size_t candidateBatchCount =
+        TreeEvictionEnabled() ? std::min(candidateCount, CAPACITY_PREFIX_CANDIDATE_LIMIT) : candidateCount;
+    do {
+        size_t newlyAttempted = 0;
+        const auto candidates = metaContainer_->GetEvictCandidateKeys(media, candidateBatchCount);
+        for (const auto &key : candidates) {
+            if (!attemptedKeys.emplace(key).second) {
+                continue;
+            }
+            ++newlyAttempted;
+            capacityLruReleaseAttemptCount_.fetch_add(1, std::memory_order_relaxed);
+            ForceReleaseResult releaseResult = ForceReleaseResult::OTHER_ERROR;
+            {
+                AtomicDurationGuard forceReleaseDuration(capacityForceReleaseDurationUs_);
+                releaseResult = ForceReleaseKey(key, media, targetRanks);
+            }
+            if (releaseResult != ForceReleaseResult::SUCCESS) {
+                continue;
+            }
+            capacityLruReleaseSuccessCount_.fetch_add(1, std::memory_order_relaxed);
+            if (extConfig_.prefixEvictionEnabled && !TreeEvictionEnabled()) {
+                MmcMetaMetricManager::GetInstance().IncrementPrefixEvictionLruFallbackCounter(1U);
+            }
+            capacityAllocationRetryCount_.fetch_add(1, std::memory_order_relaxed);
+            ret = globalAllocator_->Alloc(allocOpt, blobs);
+            if (ret == MMC_OK) {
+                capacityAllocationRetrySuccessCount_.fetch_add(1, std::memory_order_relaxed);
+                capacityLruAllocationSuccessCount_.fetch_add(1, std::memory_order_relaxed);
+                return ret;
+            }
         }
-        capacityLruReleaseAttemptCount_.fetch_add(1, std::memory_order_relaxed);
-        ForceReleaseResult releaseResult = ForceReleaseResult::OTHER_ERROR;
-        {
-            AtomicDurationGuard forceReleaseDuration(capacityForceReleaseDurationUs_);
-            releaseResult = ForceReleaseKey(key, media, targetRanks);
+        // Tree removal can expose a parent as a new medium-local leaf. Pull another snapshot until no unseen leaf is
+        // available. LRU/FIFO already return their complete candidate population in one call.
+        if (!TreeEvictionEnabled() || newlyAttempted == 0U) {
+            break;
         }
-        if (releaseResult != ForceReleaseResult::SUCCESS) {
-            continue;
-        }
-        capacityLruReleaseSuccessCount_.fetch_add(1, std::memory_order_relaxed);
-        if (extConfig_.prefixEvictionEnabled) {
-            MmcMetaMetricManager::GetInstance().IncrementPrefixEvictionLruFallbackCounter(1U);
-        }
-        capacityAllocationRetryCount_.fetch_add(1, std::memory_order_relaxed);
-        ret = globalAllocator_->Alloc(allocOpt, blobs);
-        if (ret == MMC_OK) {
-            capacityAllocationRetrySuccessCount_.fetch_add(1, std::memory_order_relaxed);
-            capacityLruAllocationSuccessCount_.fetch_add(1, std::memory_order_relaxed);
-            return ret;
-        }
-    }
+    } while (attemptedKeys.size() < candidateCount);
     capacityEvictionExhaustedFailureCount_.fetch_add(1, std::memory_order_relaxed);
     return originRet;
 }
@@ -1489,21 +1736,31 @@ size_t MmcMetaManager::ForceEvictForFragmentation(MediaType media, const std::ve
     const size_t releaseTarget =
         std::max(totalKeys * FORCE_EVICT_RELEASE_PERCENT / FORCE_EVICT_PERCENT_DENOM, static_cast<size_t>(1));
 
-    // 从 LRU 尾部直接强制释放 5% 的 key；有活跃租约等不可释放的 key 跳过后，
-    // 向后延伸一次补足目标（候选预留一倍余量），遍历完候选即结束，不再继续延伸
+    // 从当前容器的淘汰候选中强制释放 5% 的 key；有活跃租约等不可释放的 key 跳过。
+    // 树模式按批次继续取新暴露的父节点，LRU/FIFO 模式仍只取一次完整候选快照。
     const size_t fetchCount = std::min(releaseTarget * FORCE_EVICT_FETCH_MULTIPLIER, totalKeys);
-    const auto candidateKeys = metaContainer_->GetEvictCandidateKeys(media, fetchCount);
-
     size_t releasedCount = 0;
-    for (const auto &key : candidateKeys) {
-        if (releasedCount >= releaseTarget) {
+    std::unordered_set<std::string> attemptedKeys;
+    do {
+        size_t newlyAttempted = 0;
+        const auto candidateKeys = metaContainer_->GetEvictCandidateKeys(media, fetchCount);
+        for (const auto &key : candidateKeys) {
+            if (releasedCount >= releaseTarget) {
+                break;
+            }
+            if (!attemptedKeys.emplace(key).second) {
+                continue;
+            }
+            ++newlyAttempted;
+            // 同步释放：move-down 或直接删除，跳过有活跃租约的 key；仅释放碎片化 rank 上的 blob。
+            if (ForceReleaseKey(key, media, fragmentedRanks) == ForceReleaseResult::SUCCESS) {
+                ++releasedCount;
+            }
+        }
+        if (!TreeEvictionEnabled() || newlyAttempted == 0U) {
             break;
         }
-        // 同步释放：move-down 或直接删除，跳过有活跃租约的 key；仅释放碎片化 rank 上的 blob在 ForceReleaseKey 内部完成
-        if (ForceReleaseKey(key, media, fragmentedRanks) == ForceReleaseResult::SUCCESS) {
-            ++releasedCount;
-        }
-    }
+    } while (releasedCount < releaseTarget && attemptedKeys.size() < totalKeys);
 
     MMC_LOG_INFO("ForceEvictForFragmentation media: " << media << ", wantAllocSize: " << wantAllocSize
                                                       << ", totalKeys: " << totalKeys << ", releaseTarget: "
@@ -1516,7 +1773,7 @@ MmcMetaManager::ForceReleaseResult MmcMetaManager::ForceReleaseKey(const std::st
                                                                    const std::vector<uint32_t> &targetRanks)
 {
     // 与 EvictCallBackFunction 同构但同步执行：双写已保证数据在目标层有副本，
-    // 直接同步删除源层 blob 无需 move-down；有活跃租约时跳过（LRU 不动）。
+    // 直接同步删除源层 blob 无需 move-down；有活跃租约时跳过（容器候选状态不动）。
     MmcMemObjMetaPtr objMeta;
     if (metaContainer_->Get(key, objMeta) != MMC_OK || objMeta == nullptr) {
         RecordForceReleaseResult(ForceReleaseResult::MISSING_KEY);
@@ -2111,11 +2368,18 @@ Result MmcMetaManager::UpdateState(const std::string &key, const MmcLocation &lo
     for (const auto &b : storedBlobs) {
         KvEventStored(key, b.first, b.second);
     }
-    if (extConfig_.prefixEvictionEnabled && actRet == MMC_WRITE_OK && result == MMC_OK && !storedBlobs.empty()) {
-        uint64_t generation = 0;
-        const Result prefixRet = prefixTreeIndex_.MarkReady(key, generation);
-        if (prefixRet != MMC_OK && prefixRet != MMC_OBJECT_NOT_EXISTS) {
-            MMC_LOG_WARN("UpdateState: unable to mark prefix node ready, key=" << key << ", ret=" << prefixRet);
+    if (actRet == MMC_WRITE_OK && result == MMC_OK && !storedBlobs.empty()) {
+        if (TreeEvictionEnabled()) {
+            const Result treeRet = metaContainer_->MarkEvictionReadyIfMatch(key, metaObj);
+            if (treeRet != MMC_OK && treeRet != MMC_OBJECT_NOT_EXISTS && treeRet != MMC_UNMATCHED_KEY) {
+                MMC_LOG_WARN("UpdateState: unable to mark tree node ready, key=" << key << ", ret=" << treeRet);
+            }
+        } else if (PrefixIndexMaintenanceEnabled()) {
+            uint64_t generation = 0;
+            const Result prefixRet = prefixTreeIndex_.MarkReady(key, generation);
+            if (prefixRet != MMC_OK && prefixRet != MMC_OBJECT_NOT_EXISTS) {
+                MMC_LOG_WARN("UpdateState: unable to mark prefix node ready, key=" << key << ", ret=" << prefixRet);
+            }
         }
     }
     MMC_LOG_DEBUG("UpdateState exit, key=" << key << ", loc=" << loc << ", action=" << static_cast<uint32_t>(actRet)
@@ -2125,13 +2389,23 @@ Result MmcMetaManager::UpdateState(const std::string &key, const MmcLocation &lo
 
 Result MmcMetaManager::RegisterPrefixPending(const std::string &key, const std::string &parentKey)
 {
-    if (!extConfig_.prefixEvictionEnabled) {
+    if (!TreeEvictionEnabled() && !PrefixIndexMaintenanceEnabled()) {
         return MMC_OK;
     }
     MmcMemObjMetaPtr meta;
     const Result getRet = metaContainer_->Get(key, meta);
     if (getRet != MMC_OK || meta == nullptr) {
         return getRet == MMC_OK ? MMC_UNMATCHED_KEY : getRet;
+    }
+
+    if (TreeEvictionEnabled()) {
+        const Result treeRet = metaContainer_->RegisterEvictionParentIfMatch(key, meta, parentKey);
+        if (treeRet == MMC_UNMATCHED_STATE) {
+            MMC_LOG_WARN("RegisterPrefixPending: preserving first parent for tree key="
+                         << key << ", requested parent=" << parentKey);
+            return MMC_OK;
+        }
+        return treeRet;
     }
 
     std::lock_guard<std::mutex> lock(prefixTreeRegistrationMutex_);
@@ -2163,7 +2437,7 @@ Result MmcMetaManager::RegisterPrefixPending(const std::string &key, const std::
 
 void MmcMetaManager::TouchPrefixNode(const std::string &key)
 {
-    if (!extConfig_.prefixEvictionEnabled) {
+    if (TreeEvictionEnabled() || !PrefixIndexMaintenanceEnabled()) {
         return;
     }
     const Result ret = prefixTreeIndex_.Touch(key);
@@ -2174,7 +2448,8 @@ void MmcMetaManager::TouchPrefixNode(const std::string &key)
 
 void MmcMetaManager::RemovePrefixNodeIfMatch(const std::string &key, const MmcMemObjMetaPtr &expected)
 {
-    if (!extConfig_.prefixEvictionEnabled || expected == nullptr) {
+    // The tree container updates its structural state atomically with metadata removal.
+    if (TreeEvictionEnabled() || !PrefixIndexMaintenanceEnabled() || expected == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> lock(prefixTreeRegistrationMutex_);
@@ -2711,6 +2986,9 @@ Result MmcMetaManager::RebuildMeta(std::vector<std::pair<std::string, MmcMemBlob
             }
             ret = metaContainer_->Insert(key, objMeta);
             if (ret == MMC_OK) {
+                if (TreeEvictionEnabled()) {
+                    (void)metaContainer_->MarkEvictionReadyIfMatch(key, objMeta);
+                }
                 continue;
             }
         }
@@ -3054,7 +3332,7 @@ Result MmcMetaManager::Query(const std::string &key, uint64_t operateId, uint32_
     }
 
     TP_TRACE_BEGIN(TP_MMC_META_QUERY_PROMOTE_LRU);
-    auto ret = metaContainer_->Promote(key);
+    auto ret = PromoteOnRead(key);
     TP_TRACE_END(TP_MMC_META_QUERY_PROMOTE_LRU, ret);
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("Query key: " << key << " Promote failed. ErrCode: " << ret);
@@ -3100,7 +3378,7 @@ Result MmcMetaManager::AddLease(const std::string &key, uint64_t operateId, uint
     }
 
     TP_TRACE_BEGIN(TP_MMC_META_ADD_LEASE_PROMOTE_LRU);
-    auto ret = metaContainer_->Promote(key);
+    auto ret = PromoteOnRead(key);
     TP_TRACE_END(TP_MMC_META_ADD_LEASE_PROMOTE_LRU, ret);
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("AddLease key: " << key << " Promote failed. ErrCode: " << ret);

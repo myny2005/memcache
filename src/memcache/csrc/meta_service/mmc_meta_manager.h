@@ -105,6 +105,72 @@ struct CapacityEvictionStats {
     uint64_t defragEvictionDurationUs{0};
 };
 
+// Internal benchmark controls. These are intentionally separate from normal
+// watermark/capacity eviction so an experiment can measure candidate selection
+// on an otherwise idle, fully populated cache.
+enum class EvictionSelectionBenchmarkMode : uint8_t {
+    LRU = 0,
+    PREFIX_LEAF = 1,
+};
+
+struct EvictionSelectionBenchmarkOptions {
+    MediaType media{MEDIA_DRAM};
+    uint64_t targetBytes{0};
+    size_t targetKeyCount{0};
+    EvictionSelectionBenchmarkMode mode{EvictionSelectionBenchmarkMode::LRU};
+};
+
+struct EvictionSelectionBenchmarkStats {
+    uint64_t initialResidentBytes{0};
+    uint64_t targetBytes{0};
+    uint64_t releasedBytes{0};
+    uint64_t totalWallTimeUs{0};
+    // candidateSelectionDurationUs contains the prefix/LRU selection work.
+    // The more specific selection timers below are nested subsets and must not
+    // be added to it.
+    uint64_t candidateSelectionDurationUs{0};
+    uint64_t lruCandidateEnumerationDurationUs{0};
+    uint64_t prefixHeapOperationDurationUs{0};
+    uint64_t candidateValidationDurationUs{0};
+    uint64_t candidateRequeueDurationUs{0};
+    uint64_t evictionCallbackDurationUs{0};
+    // Normal eviction schedules final blob release asynchronously. This is the
+    // time spent waiting for the allocator to observe those releases.
+    uint64_t asyncReleaseWaitDurationUs{0};
+    // This controlled benchmark uses normal eviction callbacks, not the
+    // synchronous capacity-recovery ForceReleaseKey path.
+    uint64_t forceReleaseDurationUs{0};
+    bool forceReleaseApplicable{false};
+    uint64_t evictLockWaitDurationUs{0};
+    uint64_t evictLockHoldDurationUs{0};
+    uint64_t prefixShardLockWaitDurationNs{0};
+    uint64_t prefixShardLockHoldDurationNs{0};
+    uint64_t prefixHeapLockWaitDurationNs{0};
+    uint64_t prefixHeapLockHoldDurationNs{0};
+    uint64_t callbackObjectLockWaitDurationNs{0};
+    uint64_t callbackObjectLockHoldDurationNs{0};
+    uint64_t keysAttempted{0};
+    uint64_t keysReleased{0};
+    uint64_t blobsReleased{0};
+    uint64_t failedReleases{0};
+    uint64_t lruFallbacks{0};
+    uint64_t heapPushes{0};
+    uint64_t heapPops{0};
+    uint64_t staleHeapPops{0};
+    uint64_t candidateValidations{0};
+    uint64_t candidateRequeues{0};
+    bool targetReached{false};
+};
+
+struct EvictionSelectionBenchmarkCacheState {
+    uint64_t keyCount{0};
+    uint64_t residentBytes{0};
+    uint64_t readableBlobCount{0};
+    uint64_t allocatedBlobCount{0};
+    uint64_t activeLeaseCount{0};
+    uint64_t outstandingWriteLeaseCount{0};
+};
+
 struct MmcMemMetaDesc {
     uint16_t prot_{0};
     uint8_t priority_{0};
@@ -180,8 +246,15 @@ struct MmcMemMetaDesc {
 
 struct MmcMetaExtConfig {
     bool prefetchEnabled = false;
-    // Disabled by default: normal eviction uses only LRU until prefix behavior is explicitly enabled.
+    // Disabled by default: LRU modes use no prefix helper until explicitly enabled. Tree-only mode rejects this flag.
     bool prefixEvictionEnabled = false;
+    // Disabled by default: ordinary candidate ordering remains access-based LRU unless FIFO is explicitly enabled.
+    // Tree-only mode rejects this flag.
+    bool fifoEvictionEnabled = false;
+    // Benchmark-only switch for configuration D. It maintains PrefixTreeIndex
+    // lifecycle metadata but leaves normal eviction on the standard LRU path.
+    // It is not wired to production configuration.
+    bool prefixIndexMaintenanceEnabled = false;
     uint64_t pendingWaitTimeoutMs = 300U;
 };
 
@@ -225,8 +298,8 @@ public:
         globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>();
         MMC_ASSERT_LOG_AND_RETURN(globalAllocator_ != nullptr, "globalAllocator_ is nullptr", MMC_MALLOC_FAILED);
         auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
-        metaContainer_ =
-            MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+        metaContainer_ = MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>::Create(
+            lruType_, GetTypeFunc, lruShardCount_, extConfig_.fifoEvictionEnabled);
         MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
@@ -316,8 +389,8 @@ public:
     Result UpdateState(const std::string &key, const MmcLocation &loc, const BlobActionResult &actRet,
                        uint64_t operateId);
 
-    // Prefix metadata is best-effort and independent from object/blob metadata. Parent-aware allocation invokes this
-    // only after the real allocation has succeeded.
+    // Parent-aware allocation invokes this only after the real allocation has succeeded. In legacy prefix-helper mode
+    // the relation is best-effort metadata; in tree-only mode it is stored by the authoritative metadata container.
     Result RegisterPrefixPending(const std::string &key, const std::string &parentKey);
 
     PrefixTreeIndexStats GetPrefixTreeIndexStats() const
@@ -326,6 +399,14 @@ public:
     }
 
     CapacityEvictionStats GetCapacityEvictionStats() const;
+
+    // These internal methods support the in-tree eviction-selection benchmark.
+    // They do not alter production eviction policy or configuration. The
+    // controlled path is single-flight and must be invoked only when the caller
+    // has stopped ordinary cache traffic.
+    Result GetEvictionSelectionBenchmarkCacheState(MediaType media, EvictionSelectionBenchmarkCacheState &state);
+    Result RunEvictionSelectionBenchmark(const EvictionSelectionBenchmarkOptions &options,
+                                         EvictionSelectionBenchmarkStats &stats);
 
     // Actual Remove outcome, allowing REST and other callers to count real behavior rather than infer from request
     // flags.
@@ -630,6 +711,22 @@ public:
                               std::vector<uint64_t> &sizes, uint32_t requestRank);
 
 private:
+    bool TreeEvictionEnabled() const noexcept
+    {
+        return lruType_ == MetaLruType::TREE;
+    }
+
+    bool PrefixIndexMaintenanceEnabled() const noexcept
+    {
+        return !TreeEvictionEnabled() &&
+               (extConfig_.prefixEvictionEnabled || extConfig_.prefixIndexMaintenanceEnabled);
+    }
+
+    Result PromoteOnRead(const std::string &key)
+    {
+        return TreeEvictionEnabled() ? MMC_OK : metaContainer_->Promote(key);
+    }
+
     Result ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &memObj, MmcMemBlobPtr &upperBlob,
                         MmcMemBlobPtr &lowerBlob);
     Result ResolveAndFillMetaDesc(const std::string &key, uint64_t operateId, MmcBlobFilterPtr filterPtr,

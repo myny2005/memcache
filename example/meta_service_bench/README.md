@@ -88,10 +88,18 @@ from the index. C enables normal watermark eviction that prefers ready prefix-tr
 | `--components N` | Physical components per logical page; `2` means K and V. |
 | `--seed N` | Deterministic request generator seed. |
 | `--prefix-eviction` | Enable prefix-leaf preference for normal watermark eviction. Default: off. |
+| `--fifo-eviction` | Use insertion-order FIFO instead of access-order LRU for ordinary eviction. Default: off. |
+| `--tree-eviction` | Use medium-local tree leaves as the only eviction policy, without read-side recency maintenance. Cannot be combined with the previous two flags. Default: off. |
 | `--prefix-allocation legacy` | Use the original non-parent-aware `BatchAllocRequest`; use with LRU only (A). |
 | `--prefix-allocation parent-aware` | Use `BatchAllocWithParentsRequest`; use without prefix eviction for B and with it for C. Default. |
 | `--require-eviction` | Return failure unless the final direct MetaService snapshot reports at least one eviction. |
 | `--validate-prefix-workload` | Run the pure generator self-check and exit. |
+
+Tree-only example:
+
+```bash
+./bench_meta_service --workload prefix_tree --prefix-allocation parent-aware --tree-eviction --require-eviction
+```
 
 ### Examples
 

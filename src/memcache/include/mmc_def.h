@@ -28,6 +28,7 @@
 #define MMC_DEFAULT_META_NET_POOL_BASE   16U
 #define MMC_META_LRU_TYPE_LRU            0U
 #define MMC_META_LRU_TYPE_SHARDED_LRU    1U
+#define MMC_META_LRU_TYPE_TREE           2U
 
 /* Media type values, consistent with internal enum MediaType (see common/mmc_types.h) */
 #define MMC_MEDIA_HBM  0
@@ -103,9 +104,11 @@ typedef struct {
     mmc_zmq_config_t zmq;
     uint64_t pendingWaitTimeoutMs;
     uint32_t evictCheckIntervalSeconds;
-    /* Meta LRU implementation: MMC_META_LRU_TYPE_LRU or MMC_META_LRU_TYPE_SHARDED_LRU. */
+    /* Metadata eviction container: MMC_META_LRU_TYPE_LRU, MMC_META_LRU_TYPE_SHARDED_LRU, or
+     * MMC_META_LRU_TYPE_TREE. */
     uint32_t lruType;
-    /* Used only when lruType is MMC_META_LRU_TYPE_SHARDED_LRU. Must be a power of two in [1, 1024]. */
+    /* Used when lruType is MMC_META_LRU_TYPE_SHARDED_LRU or MMC_META_LRU_TYPE_TREE.
+     * Must be a power of two in [1, 1024]. */
     uint32_t lruShardCount;
     // SSD 元数据模式属于 MetaService 启动配置；零值保持原有 aggregated 行为。
     uint32_t ssdMetadataMode; // 0: aggregated; 1: separated
@@ -118,6 +121,8 @@ typedef struct {
     uint32_t netPoolBase;
     // Enables best-effort prefix-aware candidate selection for normal watermark eviction. Disabled by default.
     bool prefixEvictionEnabled;
+    // Uses insertion-order FIFO instead of access-order LRU for ordinary eviction. Disabled by default.
+    bool fifoEvictionEnabled;
 } mmc_meta_service_config_t;
 
 typedef struct {

@@ -165,6 +165,37 @@ TEST_F(TestMmcMetaContainerLRU, GetMediaKeyCountAndEvictCandidateKeys)
     EXPECT_EQ(keys[1], "key2");
 }
 
+TEST(TestMmcMetaContainerFIFO, PromoteKeepsInsertionOrder)
+{
+    using Container = MmcMetaContainerLRU<std::string, int>;
+    auto getTypeFunc = [](const int &) -> MediaType { return MEDIA_DRAM; };
+    Container container(getTypeFunc, true);
+
+    ASSERT_EQ(container.Insert("key1", 1), MMC_OK);
+    ASSERT_EQ(container.Insert("key2", 2), MMC_OK);
+    ASSERT_EQ(container.Insert("key3", 3), MMC_OK);
+    ASSERT_EQ(container.Promote("key1"), MMC_OK);
+
+    EXPECT_EQ(container.GetEvictCandidateKeys(MEDIA_DRAM, 3U),
+              (std::vector<std::string>{"key1", "key2", "key3"}));
+}
+
+TEST(TestMmcMetaContainerFIFO, PromoteRevivesLazyEntryAsNewest)
+{
+    using Container = MmcMetaContainerLRU<std::string, int>;
+    auto getTypeFunc = [](const int &) -> MediaType { return MEDIA_DRAM; };
+    Container container(getTypeFunc, true);
+
+    ASSERT_EQ(container.Insert("key1", 1), MMC_OK);
+    ASSERT_EQ(container.Insert("key2", 2), MMC_OK);
+    ASSERT_EQ(container.Insert("key3", 3), MMC_OK);
+    ASSERT_EQ(container.Demote("key2"), MMC_OK);
+    ASSERT_EQ(container.Promote("key2"), MMC_OK);
+
+    EXPECT_EQ(container.GetEvictCandidateKeys(MEDIA_DRAM, 3U),
+              (std::vector<std::string>{"key1", "key3", "key2"}));
+}
+
 TEST_F(TestMmcMetaContainerLRU, EraseIfEmpty)
 {
     constexpr int nonEmptyValue = 100;

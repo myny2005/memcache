@@ -25,6 +25,7 @@ namespace mmc {
 enum class MetaLruType : uint32_t {
     LRU = MMC_META_LRU_TYPE_LRU,
     SHARDED_LRU = MMC_META_LRU_TYPE_SHARDED_LRU,
+    TREE = MMC_META_LRU_TYPE_TREE,
 };
 
 template<typename Key, typename Value>
@@ -63,6 +64,21 @@ public:
     virtual Result InsertLru(const Key &key, MediaType type) = 0;
     virtual Result InsertLruIfMatch(const Key &key, const Value &expected, MediaType type) = 0;
     virtual Result RemoveFromLru(const Key &key, MediaType type) = 0;
+
+    // Tree-only eviction lifecycle hooks. LRU implementations intentionally leave these as no-ops.
+    virtual Result RegisterEvictionParentIfMatch(const Key &key, const Value &expected, const Key &parentKey)
+    {
+        (void)key;
+        (void)expected;
+        (void)parentKey;
+        return MMC_SKIPPED;
+    }
+    virtual Result MarkEvictionReadyIfMatch(const Key &key, const Value &expected)
+    {
+        (void)key;
+        (void)expected;
+        return MMC_SKIPPED;
+    }
 
     // Evict caller-supplied best-effort candidates while holding the container's normal identity/LRU locks. A
     // candidate may be stale or belong to a different tier; implementations must validate it before moveFunc runs.
@@ -104,7 +120,8 @@ template<typename Key, typename Value>
 class MmcMetaContainerFactory {
 public:
     static MmcRef<MmcMetaContainer<Key, Value>>
-    Create(MetaLruType lruType, std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount);
+    Create(MetaLruType lruType, std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount,
+           bool fifoEvictionEnabled = false);
 };
 } // namespace mmc
 } // namespace ock

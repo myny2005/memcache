@@ -118,16 +118,37 @@ TEST_F(TestMmcMetaContainerShardedLRU, FactoryCreatesConfiguredContainer)
 {
     using LruContainer = MmcMetaContainerLRU<std::string, int>;
     using ShardedLruContainer = MmcMetaContainerShardedLRU<std::string, int>;
+    using TreeContainer = MmcMetaContainerTree<std::string, int>;
     auto getTypeFunc = [](const int &value) -> MediaType { return MEDIA_DRAM; };
     auto lru = MmcMetaContainerFactory<std::string, int>::Create(MetaLruType::LRU, getTypeFunc,
                                                                  MMC_DEFAULT_META_LRU_SHARD_COUNT);
     auto shardedLru = MmcMetaContainerFactory<std::string, int>::Create(MetaLruType::SHARDED_LRU, getTypeFunc,
                                                                         MMC_DEFAULT_META_LRU_SHARD_COUNT);
+    auto tree = MmcMetaContainerFactory<std::string, int>::Create(MetaLruType::TREE, getTypeFunc,
+                                                                  MMC_DEFAULT_META_LRU_SHARD_COUNT);
 
     ASSERT_NE(lru.Get(), nullptr);
     ASSERT_NE(shardedLru.Get(), nullptr);
+    ASSERT_NE(tree.Get(), nullptr);
     EXPECT_NE(dynamic_cast<LruContainer *>(lru.Get()), nullptr);
     EXPECT_NE(dynamic_cast<ShardedLruContainer *>(shardedLru.Get()), nullptr);
+    EXPECT_NE(dynamic_cast<TreeContainer *>(tree.Get()), nullptr);
+}
+
+TEST_F(TestMmcMetaContainerShardedLRU, FifoFactoryKeepsGlobalInsertionOrderAfterPromote)
+{
+    auto getTypeFunc = [](const int &) -> MediaType { return MEDIA_DRAM; };
+    auto fifo = MmcMetaContainerFactory<std::string, int>::Create(
+        MetaLruType::SHARDED_LRU, getTypeFunc, MMC_DEFAULT_META_LRU_SHARD_COUNT, true);
+    ASSERT_NE(fifo.Get(), nullptr);
+
+    ASSERT_EQ(fifo->Insert("key1", 1), MMC_OK);
+    ASSERT_EQ(fifo->Insert("key2", 2), MMC_OK);
+    ASSERT_EQ(fifo->Insert("key3", 3), MMC_OK);
+    ASSERT_EQ(fifo->Promote("key1"), MMC_OK);
+
+    EXPECT_EQ(fifo->GetEvictCandidateKeys(MEDIA_DRAM, 3U),
+              (std::vector<std::string>{"key1", "key2", "key3"}));
 }
 
 TEST_F(TestMmcMetaContainerShardedLRU, GetGlobalEvictCandidateKeys)

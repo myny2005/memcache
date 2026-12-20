@@ -462,13 +462,15 @@ void DefineMmcStructModule(py::module_ &m)
                 )pbdoc")
             .def_readwrite("lru_shard_count", &mmc_meta_service_config_t::lruShardCount,
                            R"pbdoc(
-                    Meta LRU shard count. Must be a power of two in the range [1, 1024].
-                    Takes effect only when lru_type is sharded_lru.
-                )pbdoc")
+                     Metadata container shard count. Must be a power of two in the range [1, 1024].
+                     Takes effect when lru_type is sharded_lru or tree.
+                 )pbdoc")
             .def_readwrite("lru_type", &mmc_meta_service_config_t::lruType,
-                            "Meta LRU type: 0=lru, 1=sharded_lru (default).")
+                             "Metadata eviction container: 0=lru, 1=sharded_lru (default), 2=tree.")
             .def_readwrite("prefix_eviction_enabled", &mmc_meta_service_config_t::prefixEvictionEnabled,
                            "Prefer prefix-tree leaves before ordinary LRU during normal watermark eviction.")
+            .def_readwrite("fifo_eviction_enabled", &mmc_meta_service_config_t::fifoEvictionEnabled,
+                           "Use insertion-order FIFO instead of access-order LRU for ordinary eviction.")
             .def_readwrite("lease_ttl_ms", &mmc_meta_service_config_t::leaseTtlMs,
                            R"pbdoc(
                     Default read lease TTL in milliseconds.

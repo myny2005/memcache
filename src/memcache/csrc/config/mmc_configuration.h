@@ -47,7 +47,7 @@ constexpr uint64_t HBM_SIZE_ALIGNMENT = 2097152;  // 2MB
 
 const std::string BOOL_ENUM_STR = "false||true";
 const std::string LOG_LEVEL_ENUM_STR = "debug||info||warn||error";
-const std::string META_LRU_TYPE_ENUM_STR = "lru||sharded_lru";
+const std::string META_LRU_TYPE_ENUM_STR = "lru||sharded_lru||tree";
 const std::string LOG_OUTPUT_TARGET_ENUM_STR = "screen||file||both";
 const std::string SSD_METADATA_MODE_ENUM_STR = "aggregated||separated";
 constexpr int32_t LOG_OUTPUT_TARGET_SCREEN = 0;
@@ -374,9 +374,16 @@ public:
         config.pendingWaitTimeoutMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_PENDING_WAIT_TIMEOUT_MS));
         config.leaseTtlMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_META_LEASE_TTL_MS));
         config.lruShardCount = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_LRU_SHARD_COUNT));
-        config.lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE) == "sharded_lru" ? MMC_META_LRU_TYPE_SHARDED_LRU
-                                                                                          : MMC_META_LRU_TYPE_LRU;
+        const std::string lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE);
+        if (lruType == "tree") {
+            config.lruType = MMC_META_LRU_TYPE_TREE;
+        } else if (lruType == "sharded_lru") {
+            config.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
+        } else {
+            config.lruType = MMC_META_LRU_TYPE_LRU;
+        }
         config.prefixEvictionEnabled = GetBool(ConfConstant::OCK_MMC_PREFIX_EVICTION_ENABLED);
+        config.fifoEvictionEnabled = GetBool(ConfConstant::OCK_MMC_FIFO_EVICTION_ENABLED);
         config.evictYieldInterval = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_INTERVAL));
         config.evictYieldDurationUs = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_DURATION_US));
         config.logRotationFileSize = GetInt(ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE) * MB_NUM;

@@ -177,6 +177,10 @@ TEST_F(TestMmcConfiguration, MetaLruTypeConfigDefaultsAndConverts)
     config.Set(ConfConstant::OCK_MMC_META_LRU_TYPE.first, std::string("lru"));
     config.GetMetaServiceConfig(metaConfig);
     EXPECT_EQ(metaConfig.lruType, MMC_META_LRU_TYPE_LRU);
+
+    config.Set(ConfConstant::OCK_MMC_META_LRU_TYPE.first, std::string("tree"));
+    config.GetMetaServiceConfig(metaConfig);
+    EXPECT_EQ(metaConfig.lruType, MMC_META_LRU_TYPE_TREE);
 }
 
 TEST_F(TestMmcConfiguration, EvictYieldConfigRangeValidationTest)

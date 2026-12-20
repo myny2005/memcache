@@ -966,7 +966,7 @@ Result MmcRestApiFacade::BuildPrometheusMetrics(bool serviceReady, std::string &
                        "counter");
     AppendMetricValue(oss, "memcache_prefix_eviction_success_total", metricSnapshot.prefixEvictionSuccessCount);
     AppendMetricHeader(oss, "memcache_prefix_eviction_lru_fallback_total",
-                       "Eviction slots completed through ordinary LRU", "counter");
+                        "Eviction slots completed through the ordinary LRU/FIFO policy", "counter");
     AppendMetricValue(oss, "memcache_prefix_eviction_lru_fallback_total",
                       metricSnapshot.prefixEvictionLruFallbackCount);
     AppendMetricHeader(oss, "memcache_flush_blobs_total", "Total number of SSD blobs registered via async flush",
