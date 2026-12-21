@@ -34,10 +34,21 @@ using TreeContainer = MmcMetaContainerTree<std::string, TreeTestValue>;
 constexpr uint16_t kTestHighWatermark = 90U;
 constexpr uint16_t kTestLowWatermark = 0U;
 
-std::unique_ptr<TreeContainer> MakeTree()
+std::unique_ptr<TreeContainer> MakeTree(uint32_t shardCount = 1U)
 {
-    constexpr uint32_t kSingleShard = 1U;
-    return std::make_unique<TreeContainer>([](const TreeTestValue &value) { return value.media; }, kSingleShard);
+    return std::make_unique<TreeContainer>([](const TreeTestValue &value) { return value.media; }, shardCount);
+}
+
+std::string FindKeyForShard(size_t shardIndex, size_t shardCount)
+{
+    constexpr size_t kMaxShardKeySearch = 4096U;
+    for (size_t suffix = 0; suffix < kMaxShardKeySearch; ++suffix) {
+        const std::string key = "shard_key_" + std::to_string(suffix);
+        if (std::hash<std::string>{}(key) % shardCount == shardIndex) {
+            return key;
+        }
+    }
+    return {};
 }
 
 void InsertReady(TreeContainer &tree, const std::string &key, const TreeTestValue &value)
@@ -60,6 +71,24 @@ TEST(MmcMetaContainerTreeTest, PromoteDoesNotChangeFifoOrder)
     ASSERT_EQ(candidates.size(), 2U);
     EXPECT_EQ(candidates[0], "first");
     EXPECT_EQ(candidates[1], "second");
+}
+
+TEST(MmcMetaContainerTreeTest, GlobalHeapOrdersLeavesAcrossShards)
+{
+    constexpr size_t kShardCount = 2U;
+    auto tree = MakeTree(kShardCount);
+    const std::string oldestKey = FindKeyForShard(1U, kShardCount);
+    const std::string newestKey = FindKeyForShard(0U, kShardCount);
+    ASSERT_FALSE(oldestKey.empty());
+    ASSERT_FALSE(newestKey.empty());
+
+    InsertReady(*tree, oldestKey, {1U, MEDIA_HBM});
+    InsertReady(*tree, newestKey, {2U, MEDIA_HBM});
+
+    const auto candidates = tree->GetEvictCandidateKeys(MEDIA_HBM, kShardCount);
+    ASSERT_EQ(candidates.size(), kShardCount);
+    EXPECT_EQ(candidates[0], oldestKey);
+    EXPECT_EQ(candidates[1], newestKey);
 }
 
 TEST(MmcMetaContainerTreeTest, SameMediumChildBlocksParent)

@@ -20,10 +20,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <queue>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,13 +39,13 @@ namespace ock {
 namespace mmc {
 
 constexpr size_t kTreePlacementCount = static_cast<size_t>(MEDIA_NONE) + 1U;
-constexpr size_t kTreeQueueCount = static_cast<size_t>(MEDIA_NONE);
-constexpr size_t kTreeQueueCompactionFactor = 2U;
-constexpr size_t kTreeQueueCompactionSlack = 64U;
+constexpr size_t kTreeHeapCount = static_cast<size_t>(MEDIA_NONE);
+constexpr size_t kTreeHeapCompactionFactor = 2U;
+constexpr size_t kTreeHeapCompactionSlack = 64U;
 constexpr size_t kTreeCandidateReserveLimit = 1024U;
 
 // Tree-only metadata container: reads perform only a sharded map lookup. Structural and media lifecycle changes keep
-// FIFO queues of ready nodes that have no direct child in the same medium.
+// global heaps ordered by the FIFO sequence of ready nodes that have no direct child in the same medium.
 template<typename Key, typename Value>
 class MmcMetaContainerTree : public MmcMetaContainer<Key, Value> {
 public:
@@ -60,6 +61,7 @@ public:
 
     Result Insert(const Key &key, const Value &value) override
     {
+        CompactHeapIfRequested();
         const MediaType media = GetValueMedia(value);
         if (!IsPlacementMedia(media) || media == MEDIA_NONE) {
             MMC_LOG_ERROR("Tree insert failed, key=" << key << ", invalid media=" << static_cast<int>(media));
@@ -81,6 +83,7 @@ public:
         }
         shard.nodes.emplace(key, std::move(node));
         ++shard.mediaCounts[PlacementIndex(media)];
+        nodeCount_.fetch_add(1U, std::memory_order_relaxed);
         return MMC_OK;
     }
 
@@ -192,27 +195,38 @@ public:
             return keys;
         }
 
+        CompactHeapIfRequested();
         keys.reserve(std::min(count, kTreeCandidateReserveLimit));
         std::unordered_set<Key> selected;
-        const size_t start = NextShardStart(mediaType);
-        for (size_t offset = 0; offset < shards_.size() && keys.size() < count; ++offset) {
-            Shard &shard = *shards_[(start + offset) % shards_.size()];
+        std::vector<Candidate> rotatedCandidates;
+        const size_t inspectCount = GetHeapSize(mediaType);
+        rotatedCandidates.reserve(std::min(inspectCount, count));
+        for (size_t inspected = 0; inspected < inspectCount && keys.size() < count; ++inspected) {
+            Candidate candidate;
+            if (!PopHeapCandidate(mediaType, candidate)) {
+                break;
+            }
+            Shard &shard = ShardOf(candidate.key);
             MmcWriteGuard guard(shard.lock);
-            auto &queue = shard.leafQueues[QueueIndex(mediaType)];
-            const size_t inspectCount = queue.size();
-            for (size_t inspected = 0; inspected < inspectCount && keys.size() < count; ++inspected) {
-                Candidate candidate = std::move(queue.front());
-                queue.pop_front();
-                const auto node = shard.nodes.find(candidate.key);
-                if (!IsCurrentCandidate(shard, node, candidate, mediaType)) {
-                    continue;
-                }
-                queue.push_back(candidate);
-                if (selected.emplace(candidate.key).second) {
-                    keys.push_back(candidate.key);
-                }
+            const auto node = shard.nodes.find(candidate.key);
+            if (!IsCurrentCandidate(shard, node, candidate, mediaType)) {
+                continue;
+            }
+
+            // Candidate snapshots are also used by synchronous capacity recovery. Move every returned entry to the
+            // newest normal position so a blocked key cannot monopolize the global heap on the next snapshot.
+            ++node->second.queueVersion;
+            node->second.candidateSequence = NextCandidateSequence();
+            node->second.candidatePriority = false;
+            candidate.queueVersion = node->second.queueVersion;
+            candidate.sequence = node->second.candidateSequence;
+            candidate.priority = false;
+            rotatedCandidates.push_back(std::move(candidate));
+            if (selected.emplace(node->first).second) {
+                keys.push_back(node->first);
             }
         }
+        PushHeapCandidates(rotatedCandidates, mediaType);
         return keys;
     }
 
@@ -262,6 +276,7 @@ public:
 
     Result RegisterEvictionParentIfMatch(const Key &key, const Value &expected, const Key &parentKey) override
     {
+        CompactHeapIfRequested();
         if (key == parentKey) {
             return MMC_INVALID_PARAM;
         }
@@ -308,6 +323,7 @@ public:
 
     Result MarkEvictionReadyIfMatch(const Key &key, const Value &expected) override
     {
+        CompactHeapIfRequested();
         Shard &shard = ShardOf(key);
         MmcWriteGuard guard(shard.lock);
         const auto node = shard.nodes.find(key);
@@ -406,7 +422,21 @@ private:
         Key key;
         uint64_t generation{0};
         uint64_t queueVersion{0};
+        uint64_t sequence{0};
+        bool priority{false};
     };
+
+    struct CandidateLater {
+        bool operator()(const Candidate &left, const Candidate &right) const
+        {
+            if (left.priority != right.priority) {
+                return !left.priority && right.priority;
+            }
+            return left.priority ? left.sequence < right.sequence : left.sequence > right.sequence;
+        }
+    };
+
+    using CandidateHeap = std::priority_queue<Candidate, std::vector<Candidate>, CandidateLater>;
 
     struct ChildCounts {
         uint32_t total{0};
@@ -430,10 +460,12 @@ private:
         std::array<uint32_t, kTreePlacementCount> childCountByMedia{};
         uint64_t generation{0};
         uint64_t queueVersion{0};
+        uint64_t candidateSequence{0};
         MediaType queuedMedia{MEDIA_NONE};
         bool parentAssigned{false};
         bool ready{false};
         bool candidateQueued{false};
+        bool candidatePriority{false};
         bool evictionInProgress{false};
         bool priorityEviction{false};
     };
@@ -442,7 +474,6 @@ private:
         MmcReadWriteLock lock;
         std::unordered_map<Key, TreeNode> nodes;
         std::unordered_map<Key, ChildCounts> detachedChildren;
-        std::array<std::deque<Candidate>, kTreeQueueCount> leafQueues;
         std::array<size_t, kTreePlacementCount> mediaCounts{};
     };
 
@@ -484,6 +515,31 @@ private:
         MmcReadWriteLock *second_{nullptr};
     };
 
+    class ScopedAllShardWriteLock {
+    public:
+        explicit ScopedAllShardWriteLock(const std::vector<std::unique_ptr<Shard>> &shards)
+        {
+            locks_.reserve(shards.size());
+            for (const auto &shard : shards) {
+                shard->lock.LockWrite();
+                locks_.push_back(&shard->lock);
+            }
+        }
+
+        ~ScopedAllShardWriteLock()
+        {
+            for (auto iter = locks_.rbegin(); iter != locks_.rend(); ++iter) {
+                (*iter)->UnLock();
+            }
+        }
+
+        ScopedAllShardWriteLock(const ScopedAllShardWriteLock &) = delete;
+        ScopedAllShardWriteLock &operator=(const ScopedAllShardWriteLock &) = delete;
+
+    private:
+        std::vector<MmcReadWriteLock *> locks_;
+    };
+
     struct PreparedCandidate {
         Key key;
         Key parentKey;
@@ -507,7 +563,7 @@ private:
         return static_cast<size_t>(media);
     }
 
-    static size_t QueueIndex(MediaType media)
+    static size_t HeapIndex(MediaType media)
     {
         return static_cast<size_t>(media);
     }
@@ -523,11 +579,13 @@ private:
         if (node.candidateQueued) {
             node.candidateQueued = false;
             node.queuedMedia = MEDIA_NONE;
+            node.candidateSequence = 0U;
+            node.candidatePriority = false;
             ++node.queueVersion;
         }
     }
 
-    void RefreshCandidate(Shard &shard, const Key &key, TreeNode &node, bool forceBack = false)
+    void RefreshCandidate(Shard &, const Key &key, TreeNode &node, bool forceBack = false)
     {
         const bool eligible = IsEligible(node);
         if (node.candidateQueued && (!eligible || node.queuedMedia != node.currentMedia)) {
@@ -540,34 +598,84 @@ private:
         ++node.queueVersion;
         node.candidateQueued = true;
         node.queuedMedia = node.currentMedia;
-        Candidate candidate{key, node.generation, node.queueVersion};
-        auto &queue = shard.leafQueues[QueueIndex(node.currentMedia)];
-        if (node.priorityEviction && !forceBack) {
-            queue.push_front(std::move(candidate));
-        } else {
-            queue.push_back(std::move(candidate));
-        }
-        MaybeCompactQueue(shard, node.currentMedia);
+        node.candidateSequence = NextCandidateSequence();
+        node.candidatePriority = node.priorityEviction && !forceBack;
+        PushHeapCandidate(
+            Candidate{key, node.generation, node.queueVersion, node.candidateSequence, node.candidatePriority},
+            node.currentMedia);
     }
 
-    void MaybeCompactQueue(Shard &shard, MediaType media)
+    void PushHeapCandidate(Candidate candidate, MediaType media)
     {
-        auto &queue = shard.leafQueues[QueueIndex(media)];
-        const size_t compactThreshold = shard.nodes.size() * kTreeQueueCompactionFactor + kTreeQueueCompactionSlack;
-        if (queue.size() <= compactThreshold) {
+        std::lock_guard<std::mutex> guard(heapMutex_);
+        auto &heap = leafHeaps_[HeapIndex(media)];
+        heap.push(std::move(candidate));
+        const size_t compactThreshold = nodeCount_.load(std::memory_order_relaxed) * kTreeHeapCompactionFactor +
+                                        kTreeHeapCompactionSlack;
+        if (heap.size() > compactThreshold) {
+            heapCompactionRequested_.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    bool PopHeapCandidate(MediaType media, Candidate &candidate)
+    {
+        std::lock_guard<std::mutex> guard(heapMutex_);
+        auto &heap = leafHeaps_[HeapIndex(media)];
+        if (heap.empty()) {
+            return false;
+        }
+        candidate = heap.top();
+        heap.pop();
+        return true;
+    }
+
+    size_t GetHeapSize(MediaType media)
+    {
+        std::lock_guard<std::mutex> guard(heapMutex_);
+        return leafHeaps_[HeapIndex(media)].size();
+    }
+
+    void PushHeapCandidates(std::vector<Candidate> &candidates, MediaType media)
+    {
+        if (candidates.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> guard(heapMutex_);
+        auto &heap = leafHeaps_[HeapIndex(media)];
+        for (auto &candidate : candidates) {
+            heap.push(std::move(candidate));
+        }
+        const size_t compactThreshold = nodeCount_.load(std::memory_order_relaxed) * kTreeHeapCompactionFactor +
+                                        kTreeHeapCompactionSlack;
+        if (heap.size() > compactThreshold) {
+            heapCompactionRequested_.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void CompactHeapIfRequested()
+    {
+        if (!heapCompactionRequested_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        std::unique_lock<std::mutex> compactGuard(heapCompactionMutex_, std::try_to_lock);
+        if (!compactGuard.owns_lock() || !heapCompactionRequested_.exchange(false, std::memory_order_relaxed)) {
             return;
         }
 
-        std::deque<Candidate> compacted;
-        while (!queue.empty()) {
-            Candidate candidate = std::move(queue.front());
-            queue.pop_front();
-            const auto node = shard.nodes.find(candidate.key);
-            if (IsCurrentCandidate(shard, node, candidate, media)) {
-                compacted.push_back(std::move(candidate));
+        ScopedAllShardWriteLock shardGuard(shards_);
+        std::lock_guard<std::mutex> heapGuard(heapMutex_);
+        std::array<CandidateHeap, kTreeHeapCount> compacted;
+        for (const auto &shard : shards_) {
+            for (const auto &entry : shard->nodes) {
+                const TreeNode &node = entry.second;
+                if (!node.candidateQueued || node.queuedMedia != node.currentMedia || !IsEligible(node)) {
+                    continue;
+                }
+                compacted[HeapIndex(node.currentMedia)].push(
+                    {entry.first, node.generation, node.queueVersion, node.candidateSequence, node.candidatePriority});
             }
         }
-        queue.swap(compacted);
+        leafHeaps_.swap(compacted);
     }
 
     static void IncrementCounts(uint32_t &total, std::array<uint32_t, kTreePlacementCount> &byMedia,
@@ -652,6 +760,7 @@ private:
     Result EraseInternal(const Key &key, const Value *expected, std::function<bool(const Value &)> predicate,
                          Value *removedValue)
     {
+        CompactHeapIfRequested();
         while (true) {
             Key parentKey;
             uint64_t generation = 0;
@@ -694,12 +803,14 @@ private:
             }
             --keyShard.mediaCounts[PlacementIndex(node->second.currentMedia)];
             keyShard.nodes.erase(node);
+            nodeCount_.fetch_sub(1U, std::memory_order_relaxed);
             return MMC_OK;
         }
     }
 
     Result DemoteInternal(const Key &key, const Value *expected)
     {
+        CompactHeapIfRequested();
         Shard &shard = ShardOf(key);
         MmcWriteGuard guard(shard.lock);
         const auto node = shard.nodes.find(key);
@@ -718,6 +829,7 @@ private:
     Result UpdateMediaInternal(const Key &key, const Value *expected, MediaType newMedia, MediaType requiredOldMedia,
                                bool requireOldMedia)
     {
+        CompactHeapIfRequested();
         if (!IsPlacementMedia(newMedia)) {
             return MMC_INVALID_PARAM;
         }
@@ -775,32 +887,35 @@ private:
 
     bool PrepareNextCandidate(MediaType media, PreparedCandidate &prepared)
     {
-        const size_t start = NextShardStart(media);
-        for (size_t offset = 0; offset < shards_.size(); ++offset) {
-            Shard &shard = *shards_[(start + offset) % shards_.size()];
-            MmcWriteGuard guard(shard.lock);
-            auto &queue = shard.leafQueues[QueueIndex(media)];
-            while (!queue.empty()) {
-                Candidate candidate = std::move(queue.front());
-                queue.pop_front();
-                const auto node = shard.nodes.find(candidate.key);
-                if (!IsCurrentCandidate(shard, node, candidate, media)) {
-                    continue;
-                }
-                node->second.candidateQueued = false;
-                node->second.queuedMedia = MEDIA_NONE;
-                node->second.evictionInProgress = true;
-                ++node->second.queueVersion;
-                prepared = {candidate.key, node->second.parentKey, media, node->second.generation,
-                            node->second.queueVersion};
-                return true;
+        CompactHeapIfRequested();
+        const size_t inspectCount = GetHeapSize(media);
+        for (size_t inspected = 0; inspected < inspectCount; ++inspected) {
+            Candidate candidate;
+            if (!PopHeapCandidate(media, candidate)) {
+                break;
             }
+            Shard &shard = ShardOf(candidate.key);
+            MmcWriteGuard guard(shard.lock);
+            const auto node = shard.nodes.find(candidate.key);
+            if (!IsCurrentCandidate(shard, node, candidate, media)) {
+                continue;
+            }
+            node->second.candidateQueued = false;
+            node->second.queuedMedia = MEDIA_NONE;
+            node->second.candidateSequence = 0U;
+            node->second.candidatePriority = false;
+            node->second.evictionInProgress = true;
+            ++node->second.queueVersion;
+            prepared = {candidate.key, node->second.parentKey, media, node->second.generation,
+                        node->second.queueVersion};
+            return true;
         }
         return false;
     }
 
     bool PrepareSpecificCandidate(const Key &key, MediaType media, PreparedCandidate &prepared)
     {
+        CompactHeapIfRequested();
         Shard &shard = ShardOf(key);
         MmcWriteGuard guard(shard.lock);
         const auto node = shard.nodes.find(key);
@@ -841,7 +956,7 @@ private:
         const EvictResult result = moveFunc(prepared.key, node->second.value, prepared.media);
         if (result == EvictResult::FAIL) {
             node->second.evictionInProgress = false;
-            // A leased or otherwise blocked key must not monopolize the front of the queue.
+            // A leased or otherwise blocked key must not monopolize the top of the heap.
             RefreshCandidate(keyShard, node->first, node->second, true);
             return false;
         }
@@ -865,6 +980,7 @@ private:
         }
         --keyShard.mediaCounts[PlacementIndex(prepared.media)];
         keyShard.nodes.erase(node);
+        nodeCount_.fetch_sub(1U, std::memory_order_relaxed);
         return true;
     }
 
@@ -876,7 +992,9 @@ private:
         }
         return node->second.generation == candidate.generation &&
                node->second.queueVersion == candidate.queueVersion && node->second.candidateQueued &&
-               node->second.queuedMedia == media && node->second.currentMedia == media && IsEligible(node->second);
+               node->second.candidateSequence == candidate.sequence &&
+               node->second.candidatePriority == candidate.priority && node->second.queuedMedia == media &&
+               node->second.currentMedia == media && IsEligible(node->second);
     }
 
     void SnapshotEntries(std::vector<std::pair<Key, Value>> &entries)
@@ -900,9 +1018,9 @@ private:
         return nextGeneration_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    size_t NextShardStart(MediaType media)
+    uint64_t NextCandidateSequence()
     {
-        return nextCandidateShard_[QueueIndex(media)].fetch_add(1, std::memory_order_relaxed) % shards_.size();
+        return nextCandidateSequence_.fetch_add(1, std::memory_order_relaxed);
     }
 
     size_t ShardIndex(const Key &key) const
@@ -924,7 +1042,12 @@ private:
 
     std::function<MediaType(const Value &)> getTypeFunc_;
     std::vector<std::unique_ptr<Shard>> shards_;
-    std::array<std::atomic<size_t>, kTreeQueueCount> nextCandidateShard_{};
+    std::mutex heapMutex_;
+    std::mutex heapCompactionMutex_;
+    std::array<CandidateHeap, kTreeHeapCount> leafHeaps_;
+    std::atomic<size_t> nodeCount_{0U};
+    std::atomic<bool> heapCompactionRequested_{false};
+    std::atomic<uint64_t> nextCandidateSequence_{1U};
     std::atomic<uint64_t> nextGeneration_{1};
 };
 
